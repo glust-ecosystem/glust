@@ -54,6 +54,39 @@ pub fn generate_module(module: &UntypedModule) -> Result<String> {
     }
 
     for targeted in &module.definitions {
+        let Definition::ModuleConstant(constant) = &targeted.definition else {
+            continue;
+        };
+        let Some(annotation) = &constant.annotation else {
+            bail!(
+                "module constant `{}` is missing a type annotation \
+                 (Milestone 1 requires annotated constants)",
+                constant.name
+            );
+        };
+        // Rust `const` values cannot own a heap `String`; Gleam strings are
+        // immutable, so a `String` constant becomes a `&'static str`.
+        let ty = if is_string_type(annotation) {
+            "&'static str".to_string()
+        } else {
+            type_to_rust(annotation, &HashMap::new())?
+        };
+        let value = constant_to_rust(&constant.value, &ctx)?;
+        let publicity = match constant.publicity {
+            Publicity::Public => "pub ",
+            Publicity::Private | Publicity::Internal { .. } => "",
+        };
+        if !first {
+            out.newline();
+        }
+        first = false;
+        out.push_line(format!(
+            "{publicity}const {}: {ty} = {value};",
+            constant.name
+        ));
+    }
+
+    for targeted in &module.definitions {
         let Definition::Function(f) = &targeted.definition else {
             continue;
         };
@@ -852,6 +885,27 @@ fn constant_to_rust(constant: &gleam_core::ast::Constant<()>, ctx: &Context) -> 
         Constant::Float { value, .. } => Ok(value.to_string()),
         Constant::String { value, .. } => Ok(escape_string(value)),
         Constant::Var { name, .. } => Ok(var_to_rust(name, ctx)),
+        Constant::Record {
+            name, arguments, ..
+        } => {
+            let path = match ctx.constructors.get(name.as_str()) {
+                Some(ConstructorRef::Struct { type_name, .. }) => type_name.clone(),
+                Some(ConstructorRef::Variant {
+                    type_name, variant, ..
+                }) => format!("{type_name}::{variant}"),
+                None => name.to_string(),
+            };
+            match arguments {
+                Some(arguments) => {
+                    let args = arguments
+                        .iter()
+                        .map(|arg| constant_to_rust(&arg.value, ctx))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(format!("{path}({})", args.join(", ")))
+                }
+                None => Ok(path),
+            }
+        }
         Constant::Tuple { elements, .. } => {
             let items = elements
                 .iter()
@@ -1393,5 +1447,20 @@ pub fn crash() -> Int {
         .unwrap();
         assert!(code.contains("todo!()"));
         assert!(code.contains("panic!(\"boom\")"));
+    }
+
+    #[test]
+    fn generates_module_constants() {
+        let code = compile(
+            r#"
+pub const answer: Int = 42
+pub const greeting: String = "hi"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            "pub const answer: i64 = 42i64;\n\npub const greeting: &'static str = \"hi\";\n"
+        );
     }
 }
