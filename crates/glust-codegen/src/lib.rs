@@ -382,6 +382,9 @@ fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool, ctx: &Context) ->
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("vec![{}]", items.join(", ")))
         }
+        UntypedExpr::PipeLine { expressions, .. } => {
+            pipeline_to_rust(expressions, expected_string, ctx)
+        }
         UntypedExpr::FieldAccess {
             container, label, ..
         } => {
@@ -404,10 +407,120 @@ fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool, ctx: &Context) ->
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }
+        UntypedExpr::Todo { message, .. } => todo_to_rust(message.as_deref()),
+        UntypedExpr::Panic { message, .. } => match message {
+            Some(message) => {
+                let message = expr_to_rust_ctx(message, false, ctx)?;
+                Ok(format!("panic!({message})"))
+            }
+            None => Ok("panic!()".to_string()),
+        },
+        UntypedExpr::Echo {
+            expression,
+            message,
+            ..
+        } => echo_to_rust(expression.as_deref(), message.as_deref(), ctx),
         other => bail!(
             "expression not supported in Milestone 1: {}",
             variant_name(other)
         ),
+    }
+}
+
+/// Render a pipe `x |> f(a) |> g` as `g(f(a, x))`.
+///
+/// The untyped AST holds the pipeline as a flat list of expressions; each
+/// step receives the value accumulated so far as its **last** argument.
+fn pipeline_to_rust(
+    expressions: &[UntypedExpr],
+    expected_string: bool,
+    ctx: &Context,
+) -> Result<String> {
+    let Some((first, steps)) = expressions.split_first() else {
+        bail!("empty pipe expression");
+    };
+    let mut acc = expr_to_rust_ctx(first, false, ctx)?;
+
+    for step in steps {
+        let step_code = match step {
+            UntypedExpr::Call { fun, arguments, .. } => {
+                let fun = expr_to_rust_ctx(fun, false, ctx)?;
+                let args = arguments
+                    .iter()
+                    .map(|arg| expr_to_rust_ctx(&arg.value, false, ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                // The piped value is appended as the final argument.
+                format!("{fun}({}, {acc})", args.join(", "))
+            }
+            UntypedExpr::Var { name, .. } => {
+                let name = var_to_rust(name, ctx);
+                format!("{name}({acc})")
+            }
+            // `x |> echo` prints the value and passes it through.
+            UntypedExpr::Echo {
+                expression: None,
+                message,
+                ..
+            } => {
+                let text = match message.as_deref() {
+                    Some(UntypedExpr::String { value, .. }) => format!(" {}", value),
+                    _ => String::new(),
+                };
+                format!(
+                    "{{ let __echo = {acc}; eprintln!(\"__echo = {{__echo:?}}{text}\"); __echo }}"
+                )
+            }
+            other => bail!(
+                "pipe step not supported in Milestone 1: {}",
+                variant_name(other)
+            ),
+        };
+        acc = step_code;
+    }
+
+    // The whole pipe is the final step's value; a literal tail may need the
+    // `String` coercion.
+    if expected_string && acc.starts_with('"') {
+        acc = format!("{acc}.to_string()");
+    }
+    Ok(acc)
+}
+
+fn todo_to_rust(message: Option<&UntypedExpr>) -> Result<String> {
+    match message {
+        Some(UntypedExpr::String { value, .. }) => Ok(format!("todo!({})", escape_string(value))),
+        Some(other) => bail!(
+            "dynamic `todo` messages are not supported in Milestone 1: {}",
+            variant_name(other)
+        ),
+        None => Ok("todo!()".to_string()),
+    }
+}
+
+fn echo_to_rust(
+    expression: Option<&UntypedExpr>,
+    message: Option<&UntypedExpr>,
+    ctx: &Context,
+) -> Result<String> {
+    let text = match message {
+        Some(UntypedExpr::String { value, .. }) => format!(" {}", value),
+        Some(other) => {
+            bail!(
+                "dynamic `echo` messages are not supported in Milestone 1: {}",
+                variant_name(other)
+            )
+        }
+        None => String::new(),
+    };
+
+    match expression {
+        Some(expr) => {
+            let value = expr_to_rust_ctx(expr, false, ctx)?;
+            Ok(format!(
+                "{{\nlet __echo = {value};\neprintln!(\"__echo = {{__echo:?}}{text}\");\n__echo\n}}"
+            ))
+        }
+        None => Ok(format!("{{\neprintln!(\"{text}\");\n}}")),
     }
 }
 
@@ -429,8 +542,15 @@ fn binop_to_rust(
 
     let left = expr_to_rust_ctx(left, false, ctx)?;
     let right = expr_to_rust_ctx(right, false, ctx)?;
+    let symbol = binop_symbol(operator);
 
-    let symbol = match operator {
+    // Division and remainder on Int must be careful with Gleam semantics,
+    // but for the Milestone 1 subset `a / b` maps directly.
+    Ok(format!("{left} {symbol} {right}"))
+}
+
+fn binop_symbol(operator: &BinOp) -> &'static str {
+    match operator {
         BinOp::And => "&&",
         BinOp::Or => "||",
         BinOp::Eq => "==",
@@ -444,12 +564,8 @@ fn binop_to_rust(
         BinOp::MultInt | BinOp::MultFloat => "*",
         BinOp::DivInt | BinOp::DivFloat => "/",
         BinOp::RemainderInt => "%",
-        BinOp::Concatenate => unreachable!("handled above"),
-    };
-
-    // Division and remainder on Int must be careful with Gleam semantics,
-    // but for the Milestone 1 subset `a / b` maps directly.
-    Ok(format!("{left} {symbol} {right}"))
+        BinOp::Concatenate => unreachable!("handled before the operator is rendered"),
+    }
 }
 
 /// Flatten a nested `<>` chain into a single `format!` call.
@@ -589,8 +705,12 @@ fn case_to_rust(
         let _indent = out.indent();
         for clause in clauses {
             let pattern = pattern_to_rust(&clause.pattern[0], ctx)?;
+            let guard = match &clause.guard {
+                Some(guard) => format!(" if {}", guard_to_rust(guard, ctx)?),
+                None => String::new(),
+            };
             let then = expr_to_rust_ctx(&clause.then, expected_string, ctx)?;
-            out.push_line(format!("{pattern} => {then},"));
+            out.push_line(format!("{pattern}{guard} => {then},"));
         }
     }
     out.push_line("}");
@@ -658,6 +778,72 @@ fn classify_bool_pattern(patterns: &MultiPattern<()>) -> BoolPattern {
         Pattern::Constructor { name, .. } if name == "False" => BoolPattern::False,
         Pattern::Discard { .. } => BoolPattern::Discard,
         _ => BoolPattern::NotBool,
+    }
+}
+
+/// Render a `case` clause guard (`pattern if guard -> ...`).
+fn guard_to_rust(guard: &gleam_core::ast::ClauseGuard<()>, ctx: &Context) -> Result<String> {
+    use gleam_core::ast::ClauseGuard;
+    match guard {
+        ClauseGuard::Var { name, .. } => Ok(var_to_rust(name, ctx)),
+        ClauseGuard::Not { expression, .. } => {
+            Ok(format!("!({})", guard_to_rust(expression, ctx)?))
+        }
+        ClauseGuard::BinaryOperator {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            let left = guard_to_rust(left, ctx)?;
+            let right = guard_to_rust(right, ctx)?;
+            Ok(format!("{left} {} {right}", binop_symbol(operator)))
+        }
+        ClauseGuard::Constant(constant) => constant_to_rust(constant, ctx),
+        ClauseGuard::TupleIndex { index, tuple, .. } => {
+            Ok(format!("{}.{index}", guard_to_rust(tuple, ctx)?))
+        }
+        ClauseGuard::FieldAccess {
+            label, container, ..
+        } => Ok(format!("{}.{label}", guard_to_rust(container, ctx)?)),
+        ClauseGuard::Block { value, .. } => guard_to_rust(value, ctx),
+        ClauseGuard::ModuleSelect {
+            module_name, label, ..
+        } => Ok(format!("{module_name}::{label}")),
+        other => bail!("guard not supported in Milestone 1: {other:?}"),
+    }
+}
+
+/// Render a constant (guard literal, module constant value).
+fn constant_to_rust(constant: &gleam_core::ast::Constant<()>, ctx: &Context) -> Result<String> {
+    use gleam_core::ast::Constant;
+    match constant {
+        Constant::Int { value, .. } => Ok(format!("{value}i64")),
+        Constant::Float { value, .. } => Ok(value.to_string()),
+        Constant::String { value, .. } => Ok(escape_string(value)),
+        Constant::Var { name, .. } => Ok(var_to_rust(name, ctx)),
+        Constant::Tuple { elements, .. } => {
+            let items = elements
+                .iter()
+                .map(|element| constant_to_rust(element, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("({})", items.join(", ")))
+        }
+        Constant::List { elements, tail, .. } => {
+            let items = elements
+                .iter()
+                .map(|element| constant_to_rust(element, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            let rest = match tail {
+                Some(tail) => {
+                    let inner = constant_to_rust(tail, ctx)?;
+                    format!(", {inner}")
+                }
+                None => String::new(),
+            };
+            Ok(format!("vec![{}]{rest}", items.join(", ")))
+        }
+        other => bail!("constant not supported in Milestone 1: {other:?}"),
     }
 }
 
@@ -1122,5 +1308,60 @@ pub fn area(shape: Shape) -> Float {
             code,
             "pub enum Shape {\n    Circle(f64),\n    Rectangle(f64, f64),\n}\n\npub fn area(\n    shape: Shape\n) -> f64 {\n    match shape {\n        Shape::Circle(radius) => 3.14 * radius,\n        Shape::Rectangle(w, h) => w * h,\n    }\n}\n"
         );
+    }
+
+    #[test]
+    fn generates_pipeline() {
+        let code = compile(
+            r#"
+pub fn double(x: Int) -> Int {
+  x * 2
+}
+
+pub fn chain(x: Int) -> Int {
+  x |> double |> add(10)
+}
+"#,
+        )
+        .unwrap();
+        assert!(code.contains("add(10i64, double(x))"));
+    }
+
+    #[test]
+    fn generates_guards() {
+        let code = compile(
+            r#"
+pub fn classify(n: Int) -> String {
+  case n {
+    x if x > 0 -> "positive"
+    x if x < 0 -> "negative"
+    _ -> "zero"
+  }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            "pub fn classify(\n    n: i64\n) -> String {\n    match n {\n        x if x > 0i64 => \"positive\".to_string(),\n        x if x < 0i64 => \"negative\".to_string(),\n        _ => \"zero\".to_string(),\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn handles_todo_and_panic() {
+        let code = compile(
+            r#"
+pub fn not_implemented() -> Int {
+  todo
+}
+
+pub fn crash() -> Int {
+  panic as "boom"
+}
+"#,
+        )
+        .unwrap();
+        assert!(code.contains("todo!()"));
+        assert!(code.contains("panic!(\"boom\")"));
     }
 }
