@@ -6,6 +6,8 @@
 //! for a well-annotated subset of Gleam. The typed path (type-driven codegen)
 //! lands in Milestone 2.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{bail, Result};
 use gleam_core::ast::{
     Assignment, BinOp, Clause, Definition, MultiPattern, Pattern, Publicity, Statement, TypeAst,
@@ -14,35 +16,225 @@ use gleam_core::ast::{
 
 /// Generate Rust source for an entire Gleam module.
 ///
-/// For now all definitions must be fully type-annotated; unannotated
-/// parameters and returns are rejected with a clear error.
+/// Custom types are emitted as Rust enums (or structs for single-constructor
+/// types), then functions. Definitions must be fully type-annotated;
+/// unannotated parameters and returns are rejected with a clear error.
 pub fn generate_module(module: &UntypedModule) -> Result<String> {
+    let ctx = Context::from_module(module);
     let mut out = Emitter::new();
     let mut first = true;
 
     for targeted in &module.definitions {
-        let def = match &targeted.definition {
-            Definition::Function(f) => f,
-            // Imports, custom types, aliases and constants land in later milestones.
-            Definition::Import(_)
-            | Definition::CustomType(_)
-            | Definition::TypeAlias(_)
-            | Definition::ModuleConstant(_) => continue,
+        let Definition::CustomType(ty) = &targeted.definition else {
+            continue;
         };
-
         if !first {
             out.newline();
         }
         first = false;
-        generate_function(&mut out, def)?;
+        generate_custom_type(&mut out, ty)?;
+    }
+
+    for targeted in &module.definitions {
+        let Definition::Function(f) = &targeted.definition else {
+            continue;
+        };
+        if !first {
+            out.newline();
+        }
+        first = false;
+        generate_function(&mut out, f, &ctx)?;
     }
 
     Ok(out.finish())
 }
 
+/// Per-module information needed to render qualified names correctly.
+///
+/// The untyped AST makes `module.Function` and `record.field` look identical
+/// (`FieldAccess`), and bare constructor names are just `Var`s. We resolve the
+/// ambiguity from the module's imports and type definitions.
+struct Context {
+    /// Names used to qualify members of imported modules (module name or alias).
+    modules: HashSet<String>,
+    /// Bare constructor name -> how to render it (struct or enum variant).
+    constructors: HashMap<String, ConstructorRef>,
+}
+
+/// How a constructor must be rendered in expressions and patterns.
+enum ConstructorRef {
+    /// A single-constructor type rendered as a Rust struct.
+    Struct {
+        type_name: String,
+        fields: Vec<Option<String>>,
+    },
+    /// A variant of a Rust enum.
+    Variant {
+        type_name: String,
+        variant: String,
+        fields: Vec<Option<String>>,
+    },
+}
+
+impl Context {
+    fn from_module(module: &UntypedModule) -> Self {
+        let mut ctx = Self {
+            modules: HashSet::new(),
+            constructors: HashMap::new(),
+        };
+
+        for targeted in &module.definitions {
+            if let Definition::Import(import) = &targeted.definition {
+                if let Some(name) = import.used_name() {
+                    ctx.modules.insert(name.to_string());
+                }
+            }
+        }
+
+        for targeted in &module.definitions {
+            let Definition::CustomType(ty) = &targeted.definition else {
+                continue;
+            };
+            ctx.register_type(ty);
+        }
+
+        ctx
+    }
+
+    fn register_type(&mut self, ty: &gleam_core::ast::CustomType<()>) {
+        let type_name = ty.name.to_string();
+        let fields = |constructor: &gleam_core::ast::RecordConstructor<()>| {
+            constructor
+                .arguments
+                .iter()
+                .map(|arg| arg.label.as_ref().map(|(_, name)| name.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        // A single-constructor type with at least one argument is rendered as
+        // a Rust struct; everything else becomes an enum.
+        if let [constructor] = ty.constructors.as_slice() {
+            if !constructor.arguments.is_empty() {
+                let ref_ = ConstructorRef::Struct {
+                    fields: fields(constructor),
+                    type_name: type_name.clone(),
+                };
+                self.constructors.insert(constructor.name.to_string(), ref_);
+                return;
+            }
+        }
+
+        for constructor in &ty.constructors {
+            let ref_ = ConstructorRef::Variant {
+                fields: fields(constructor),
+                type_name: type_name.clone(),
+                variant: constructor.name.to_string(),
+            };
+            self.constructors.insert(constructor.name.to_string(), ref_);
+        }
+    }
+}
+
+fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>) -> Result<()> {
+    let publicity = match ty.publicity {
+        Publicity::Public => "pub ",
+        Publicity::Private | Publicity::Internal { .. } => "",
+    };
+
+    let params = type_params(&ty.parameters);
+    let generic = if params.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            params.values().cloned().collect::<Vec<_>>().join(", ")
+        )
+    };
+
+    // `type User { User(id: Int, name: String) }` → a Rust struct.
+    if let [constructor] = ty.constructors.as_slice() {
+        if !constructor.arguments.is_empty() {
+            out.push_line(format!("{publicity}struct {}{generic} {{", ty.name));
+            {
+                let _indent = out.indent();
+                for arg in &constructor.arguments {
+                    let field = type_to_rust(&arg.ast, &params)?;
+                    match &arg.label {
+                        Some((_, name)) => {
+                            out.push_line(format!("pub {name}: {field},"));
+                        }
+                        None => {
+                            out.push_line(format!("pub {field},"));
+                        }
+                    }
+                }
+            }
+            out.push_line("}");
+            return Ok(());
+        }
+    }
+
+    out.push_line(format!("{publicity}enum {}{generic} {{", ty.name));
+    {
+        let _indent = out.indent();
+        for constructor in &ty.constructors {
+            let args = constructor
+                .arguments
+                .iter()
+                .map(|arg| type_to_rust(&arg.ast, &params))
+                .collect::<Result<Vec<_>>>()?;
+
+            // Named fields become a struct variant: `Foo { id: i64, ... }`.
+            if !constructor.arguments.is_empty()
+                && constructor.arguments.iter().all(|arg| arg.label.is_some())
+            {
+                out.push_line(format!("{} {{", constructor.name));
+                {
+                    let _indent = out.indent();
+                    for (arg, field) in constructor.arguments.iter().zip(&args) {
+                        let Some((_, name)) = &arg.label else {
+                            unreachable!("checked above");
+                        };
+                        out.push_line(format!("{name}: {field},"));
+                    }
+                }
+                out.push_line("},");
+            } else if args.is_empty() {
+                out.push_line(format!("{},", constructor.name));
+            } else {
+                out.push_line(format!("{}({}),", constructor.name, args.join(", ")));
+            }
+        }
+    }
+    out.push_line("}");
+
+    Ok(())
+}
+
+/// Map Gleam type parameter names (`a`, `b`, ...) to Rust generic names.
+fn type_params(parameters: &[gleam_core::parse::SpannedString]) -> HashMap<String, String> {
+    const LETTERS: [&str; 7] = ["T", "U", "V", "W", "X", "Y", "Z"];
+    parameters
+        .iter()
+        .enumerate()
+        .map(|(i, (_, name))| {
+            let generic = LETTERS.get(i).copied().unwrap_or("T");
+            (
+                name.to_string(),
+                if i < LETTERS.len() {
+                    generic.to_string()
+                } else {
+                    format!("{generic}{}", i - LETTERS.len() + 1)
+                },
+            )
+        })
+        .collect()
+}
+
 fn generate_function(
     out: &mut Emitter,
     f: &gleam_core::ast::Function<(), UntypedExpr>,
+    ctx: &Context,
 ) -> Result<()> {
     let Some((_, name)) = &f.name else {
         bail!("anonymous top-level functions are not supported");
@@ -68,7 +260,7 @@ fn generate_function(
                     var
                 );
             };
-            let ty = type_to_rust(annotation)?;
+            let ty = type_to_rust(annotation, &HashMap::new())?;
             let sep = if i + 1 == f.arguments.len() { "" } else { "," };
             out.push_line(format!("{var}: {ty}{sep}"));
         }
@@ -79,13 +271,13 @@ fn generate_function(
              (Milestone 1 requires fully annotated functions)"
         );
     };
-    let ret = type_to_rust(return_annotation)?;
+    let ret = type_to_rust(return_annotation, &HashMap::new())?;
     let ret_is_string = is_string_type(return_annotation);
 
     out.push_line(format!(") -> {ret} {{"));
     {
         let _indent = out.indent();
-        emit_statements(out, &f.body, ret_is_string)?;
+        emit_statements(out, &f.body, ret_is_string, ctx)?;
     }
     out.push_line("}");
 
@@ -96,18 +288,19 @@ fn emit_statements(
     out: &mut Emitter,
     statements: &[UntypedStatement],
     expected_string: bool,
+    ctx: &Context,
 ) -> Result<()> {
     let last = statements.len().saturating_sub(1);
     for (i, statement) in statements.iter().enumerate() {
         match statement {
             Statement::Expression(expr) => {
-                let code = expr_to_rust_ctx(expr, i == last && expected_string)?;
+                let code = expr_to_rust_ctx(expr, i == last && expected_string, ctx)?;
                 // The tail expression of a block/function body has no semicolon.
                 let sep = if i == last { "" } else { ";" };
                 out.push_line(format!("{code}{sep}"));
             }
             Statement::Assignment(assignment) => {
-                emit_assignment(out, assignment, i == last)?;
+                emit_assignment(out, assignment, i == last, ctx)?;
             }
             Statement::Use(_) | Statement::Assert(_) => {
                 bail!("`use` and `assert` are not supported in Milestone 1");
@@ -121,9 +314,10 @@ fn emit_assignment(
     out: &mut Emitter,
     assignment: &Assignment<(), UntypedExpr>,
     is_tail: bool,
+    ctx: &Context,
 ) -> Result<()> {
-    let pattern = pattern_to_rust(&assignment.pattern)?;
-    let value = expr_to_rust(&assignment.value)?;
+    let pattern = pattern_to_rust(&assignment.pattern, ctx)?;
+    let value = expr_to_rust(&assignment.value, ctx)?;
     let sep = if is_tail { "" } else { ";" };
     out.push_line(format!("let {pattern} = {value}{sep}"));
     Ok(())
@@ -131,7 +325,7 @@ fn emit_assignment(
 
 /// Convert an expression to Rust, with a hint about whether a `String` is
 /// expected (used to coerce string literals to `String`).
-fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool) -> Result<String> {
+fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool, ctx: &Context) -> Result<String> {
     match expr {
         // Gleam integer literals may be radix-prefixed (`0xFF`) or decorated
         // with underscores (`1_000`), all of which are valid Rust with an `i64`
@@ -146,34 +340,30 @@ fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool) -> Result<String>
                 Ok(literal)
             }
         }
-        UntypedExpr::Var { name, .. } => Ok(var_to_rust(name)),
+        UntypedExpr::Var { name, .. } => Ok(var_to_rust(name, ctx)),
         UntypedExpr::Block { statements, .. } => {
             let mut out = Emitter::new();
             out.push_line("{");
             {
                 let _indent = out.indent();
-                emit_statements(&mut out, statements, expected_string)?;
+                emit_statements(&mut out, statements, expected_string, ctx)?;
             }
             out.push_line("}");
             Ok(out.finish())
         }
-        UntypedExpr::NegateInt { value, .. } => Ok(format!("-{}", expr_to_rust(value)?)),
-        UntypedExpr::NegateBool { value, .. } => Ok(format!("!{}", expr_to_rust(value)?)),
+        UntypedExpr::NegateInt { value, .. } => {
+            Ok(format!("-{}", expr_to_rust_ctx(value, false, ctx)?))
+        }
+        UntypedExpr::NegateBool { value, .. } => {
+            Ok(format!("!{}", expr_to_rust_ctx(value, false, ctx)?))
+        }
         UntypedExpr::BinOp {
             operator,
             left,
             right,
             ..
-        } => binop_to_rust(operator, left, right),
-        UntypedExpr::Call { fun, arguments, .. } => {
-            let fun = expr_to_rust(fun)?;
-            let args = arguments
-                .iter()
-                .map(|arg| expr_to_rust(&arg.value))
-                .collect::<Result<Vec<_>>>()?
-                .join(", ");
-            Ok(format!("{fun}({args})"))
-        }
+        } => binop_to_rust(operator, left, right, ctx),
+        UntypedExpr::Call { fun, arguments, .. } => call_to_rust(fun, arguments, ctx),
         UntypedExpr::Case {
             subjects, clauses, ..
         } => {
@@ -183,23 +373,36 @@ fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool) -> Result<String>
             let Some(clauses) = clauses else {
                 bail!("`case` expression is missing clauses");
             };
-            case_to_rust(&subjects[0], clauses, expected_string)
+            case_to_rust(&subjects[0], clauses, expected_string, ctx)
         }
         UntypedExpr::List { elements, .. } => {
             let items = elements
                 .iter()
-                .map(expr_to_rust)
+                .map(|e| expr_to_rust_ctx(e, false, ctx))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("vec![{}]", items.join(", ")))
         }
         UntypedExpr::FieldAccess {
             container, label, ..
         } => {
-            // `module.function` used as a value or a call target becomes
-            // `module::function` in Rust. Field access on records lands with
-            // custom types in Milestone 1.3.
-            let container = expr_to_rust(container)?;
-            Ok(format!("{container}::{label}"))
+            // `module.function` (module imported under `module` or an alias)
+            // becomes `module::function`; field access on a record is
+            // `value.field`. The untyped AST is ambiguous between the two, so
+            // the distinction comes from the module's imports.
+            let module_qualified = matches!(
+                container.as_ref(),
+                UntypedExpr::Var { name, .. } if ctx.modules.contains(name.as_str())
+            );
+            let container = expr_to_rust_ctx(container, false, ctx)?;
+            let sep = if module_qualified { "::" } else { "." };
+            Ok(format!("{container}{sep}{label}"))
+        }
+        UntypedExpr::Tuple { elements, .. } => {
+            let items = elements
+                .iter()
+                .map(|e| expr_to_rust_ctx(e, false, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("({})", items.join(", ")))
         }
         other => bail!(
             "expression not supported in Milestone 1: {}",
@@ -208,19 +411,24 @@ fn expr_to_rust_ctx(expr: &UntypedExpr, expected_string: bool) -> Result<String>
     }
 }
 
-fn expr_to_rust(expr: &UntypedExpr) -> Result<String> {
-    expr_to_rust_ctx(expr, false)
+fn expr_to_rust(expr: &UntypedExpr, ctx: &Context) -> Result<String> {
+    expr_to_rust_ctx(expr, false, ctx)
 }
 
-fn binop_to_rust(operator: &BinOp, left: &UntypedExpr, right: &UntypedExpr) -> Result<String> {
+fn binop_to_rust(
+    operator: &BinOp,
+    left: &UntypedExpr,
+    right: &UntypedExpr,
+    ctx: &Context,
+) -> Result<String> {
     // `a <> b` maps to format!, since Rust has no String `+`. Handle it before
     // shadowing `left`/`right` with their converted string forms.
     if matches!(operator, BinOp::Concatenate) {
-        return Ok(concatenate_to_rust(left, right));
+        return Ok(concatenate_to_rust(left, right, ctx));
     }
 
-    let left = expr_to_rust(left)?;
-    let right = expr_to_rust(right)?;
+    let left = expr_to_rust_ctx(left, false, ctx)?;
+    let right = expr_to_rust_ctx(right, false, ctx)?;
 
     let symbol = match operator {
         BinOp::And => "&&",
@@ -249,10 +457,10 @@ fn binop_to_rust(operator: &BinOp, left: &UntypedExpr, right: &UntypedExpr) -> R
 /// `format!` takes the operands as separate arguments; nested concatenation
 /// is flattened so `"a" <> b <> "c"` becomes `format!("{}{}{}", "a", b, "c")`
 /// instead of nested `format!` calls.
-fn concatenate_to_rust(left: &UntypedExpr, right: &UntypedExpr) -> String {
+fn concatenate_to_rust(left: &UntypedExpr, right: &UntypedExpr, ctx: &Context) -> String {
     let mut operands = Vec::new();
-    collect_concatenation(left, &mut operands);
-    collect_concatenation(right, &mut operands);
+    collect_concatenation(left, ctx, &mut operands);
+    collect_concatenation(right, ctx, &mut operands);
 
     // Emit the format string with one `{}` placeholder per operand.
     let format_string = vec!["{}"; operands.len()].join("");
@@ -260,7 +468,7 @@ fn concatenate_to_rust(left: &UntypedExpr, right: &UntypedExpr) -> String {
     format!("format!(\"{format_string}\", {args})")
 }
 
-fn collect_concatenation(expr: &UntypedExpr, operands: &mut Vec<String>) {
+fn collect_concatenation(expr: &UntypedExpr, ctx: &Context, operands: &mut Vec<String>) {
     match expr {
         UntypedExpr::BinOp {
             operator: BinOp::Concatenate,
@@ -268,14 +476,98 @@ fn collect_concatenation(expr: &UntypedExpr, operands: &mut Vec<String>) {
             right,
             ..
         } => {
-            collect_concatenation(left, operands);
-            collect_concatenation(right, operands);
+            collect_concatenation(left, ctx, operands);
+            collect_concatenation(right, ctx, operands);
         }
         other => {
-            if let Ok(code) = expr_to_rust(other) {
+            if let Ok(code) = expr_to_rust_ctx(other, false, ctx) {
                 operands.push(code);
             }
         }
+    }
+}
+
+/// Render a call, distinguishing ordinary functions, prelude constructors,
+/// record constructors (registry), and module-qualified functions.
+fn call_to_rust(
+    fun: &UntypedExpr,
+    arguments: &[gleam_core::ast::CallArg<UntypedExpr>],
+    ctx: &Context,
+) -> Result<String> {
+    // Constructor calls: `Green(5)`, `User(id: 5)`, `Red`.
+    if let UntypedExpr::Var { name, .. } = fun {
+        if let Some(prelude) = prelude_constructor(name) {
+            let args = arguments
+                .iter()
+                .map(|arg| expr_to_rust_ctx(&arg.value, false, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(format!("{prelude}({})", args.join(", ")));
+        }
+        if let Some(ref_) = ctx.constructors.get(name.as_str()) {
+            return constructor_call_to_rust(ref_, arguments, ctx);
+        }
+    }
+
+    let fun = expr_to_rust_ctx(fun, false, ctx)?;
+    let args = arguments
+        .iter()
+        .map(|arg| expr_to_rust_ctx(&arg.value, false, ctx))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("{fun}({})", args.join(", ")))
+}
+
+/// Render `Green(5)`, `User(id: 5, name: "x")`, `User(5, "x")` and friends.
+fn constructor_call_to_rust(
+    ref_: &ConstructorRef,
+    arguments: &[gleam_core::ast::CallArg<UntypedExpr>],
+    ctx: &Context,
+) -> Result<String> {
+    let (path, fields) = match ref_ {
+        ConstructorRef::Struct { type_name, fields } => (type_name.clone(), fields),
+        ConstructorRef::Variant {
+            type_name,
+            variant,
+            fields,
+        } => (format!("{type_name}::{variant}"), fields),
+    };
+
+    // Positional arguments keep their order.
+    if arguments.iter().all(|arg| arg.label.is_none()) {
+        let args = arguments
+            .iter()
+            .map(|arg| expr_to_rust_ctx(&arg.value, false, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(format!("{path}({})", args.join(", ")));
+    }
+
+    // Labeled arguments become named fields: `User { id: 5, name: "x" }`.
+    let named = arguments
+        .iter()
+        .filter(|arg| arg.label.is_some())
+        .map(|arg| {
+            let label = arg.label.as_ref().expect("filtered above");
+            let code = expr_to_rust_ctx(&arg.value, false, ctx)?;
+            Ok(format!("{label}: {code}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if fields.iter().any(|f| f.is_some()) {
+        Ok(format!("{path} {{ {} }}", named.join(", ")))
+    } else {
+        Ok(format!("{path}({})", named.join(", ")))
+    }
+}
+
+/// Prelude constructors that map to Rust's std types directly.
+fn prelude_constructor(name: &str) -> Option<&'static str> {
+    match name {
+        "True" => Some("true"),
+        "False" => Some("false"),
+        "Ok" => Some("Ok"),
+        "Error" => Some("Err"),
+        "Some" => Some("Some"),
+        "None" => Some("None"),
+        _ => None,
     }
 }
 
@@ -283,20 +575,21 @@ fn case_to_rust(
     subject: &UntypedExpr,
     clauses: &[Clause<UntypedExpr, ()>],
     expected_string: bool,
+    ctx: &Context,
 ) -> Result<String> {
     // A boolean case with True/False clauses becomes an if/else chain.
-    if let Some(if_else) = try_bool_case(subject, clauses, expected_string)? {
+    if let Some(if_else) = try_bool_case(subject, clauses, expected_string, ctx)? {
         return Ok(if_else);
     }
 
     let mut out = Emitter::new();
-    let subject = expr_to_rust(subject)?;
+    let subject = expr_to_rust_ctx(subject, false, ctx)?;
     out.push_line(format!("match {subject} {{"));
     {
         let _indent = out.indent();
         for clause in clauses {
-            let pattern = pattern_to_rust(&clause.pattern[0])?;
-            let then = expr_to_rust_ctx(&clause.then, expected_string)?;
+            let pattern = pattern_to_rust(&clause.pattern[0], ctx)?;
+            let then = expr_to_rust_ctx(&clause.then, expected_string, ctx)?;
             out.push_line(format!("{pattern} => {then},"));
         }
     }
@@ -313,6 +606,7 @@ fn try_bool_case(
     subject: &UntypedExpr,
     clauses: &[Clause<UntypedExpr, ()>],
     expected_string: bool,
+    ctx: &Context,
 ) -> Result<Option<String>> {
     if clauses.len() != 2 {
         return Ok(None);
@@ -323,19 +617,21 @@ fn try_bool_case(
 
     // `case x { True -> a; False -> b }` → `if x { a } else { b }`.
     let condition = match (p0, p1) {
-        (BoolPattern::True, BoolPattern::False) => expr_to_rust(subject)?,
-        (BoolPattern::False, BoolPattern::True) => format!("!({})", expr_to_rust(subject)?),
+        (BoolPattern::True, BoolPattern::False) => expr_to_rust_ctx(subject, false, ctx)?,
+        (BoolPattern::False, BoolPattern::True) => {
+            format!("!({})", expr_to_rust_ctx(subject, false, ctx)?)
+        }
         (BoolPattern::True, BoolPattern::Discard) | (BoolPattern::Discard, BoolPattern::True) => {
-            expr_to_rust(subject)?
+            expr_to_rust_ctx(subject, false, ctx)?
         }
         (BoolPattern::False, BoolPattern::Discard) | (BoolPattern::Discard, BoolPattern::False) => {
-            format!("!({})", expr_to_rust(subject)?)
+            format!("!({})", expr_to_rust_ctx(subject, false, ctx)?)
         }
         _ => return Ok(None),
     };
 
-    let then = expr_to_rust_ctx(&clauses[0].then, expected_string)?;
-    let otherwise = expr_to_rust_ctx(&clauses[1].then, expected_string)?;
+    let then = expr_to_rust_ctx(&clauses[0].then, expected_string, ctx)?;
+    let otherwise = expr_to_rust_ctx(&clauses[1].then, expected_string, ctx)?;
 
     let mut out = Emitter::new();
     out.push_line(format!("if {condition} {{"));
@@ -365,7 +661,7 @@ fn classify_bool_pattern(patterns: &MultiPattern<()>) -> BoolPattern {
     }
 }
 
-fn pattern_to_rust(pattern: &Pattern<()>) -> Result<String> {
+fn pattern_to_rust(pattern: &Pattern<()>, ctx: &Context) -> Result<String> {
     match pattern {
         Pattern::Int { value, .. } => Ok(format!("{value}i64")),
         Pattern::Float { value, .. } => Ok(value.to_string()),
@@ -373,23 +669,23 @@ fn pattern_to_rust(pattern: &Pattern<()>) -> Result<String> {
         Pattern::Variable { name, .. } => Ok(name.to_string()),
         Pattern::Discard { .. } => Ok("_".to_string()),
         Pattern::Assign { name, pattern, .. } => {
-            Ok(format!("{name} @ {}", pattern_to_rust(pattern)?))
+            Ok(format!("{name} @ {}", pattern_to_rust(pattern, ctx)?))
         }
         Pattern::Tuple { elements, .. } => {
             let items = elements
                 .iter()
-                .map(pattern_to_rust)
+                .map(|p| pattern_to_rust(p, ctx))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }
         Pattern::List { elements, tail, .. } => {
             let items = elements
                 .iter()
-                .map(pattern_to_rust)
+                .map(|p| pattern_to_rust(p, ctx))
                 .collect::<Result<Vec<_>>>()?;
             let rest = match tail {
                 Some(tail) => {
-                    let inner = pattern_to_rust(&tail.pattern)?;
+                    let inner = pattern_to_rust(&tail.pattern, ctx)?;
                     format!(", ..{inner}")
                 }
                 None => String::new(),
@@ -400,23 +696,52 @@ fn pattern_to_rust(pattern: &Pattern<()>) -> Result<String> {
             name, arguments, ..
         } => {
             // The prelude Bool constructors are emitted as Rust booleans.
-            if name == "True" {
-                return Ok("true".to_string());
+            if let Some(prelude) = prelude_constructor(name) {
+                if arguments.is_empty() {
+                    return Ok(prelude.to_string());
+                }
+                let args = arguments
+                    .iter()
+                    .map(|arg| pattern_to_rust(&arg.value, ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(format!("{prelude}({})", args.join(", ")));
             }
-            if name == "False" {
-                return Ok("false".to_string());
-            }
+
             let args = arguments
                 .iter()
-                .map(|arg| pattern_to_rust(&arg.value))
+                .map(|arg| pattern_to_rust(&arg.value, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!("{name}({})", args.join(", ")))
+
+            let path = match ctx.constructors.get(name.as_str()) {
+                Some(ConstructorRef::Struct { type_name, .. }) => type_name.clone(),
+                Some(ConstructorRef::Variant {
+                    type_name, variant, ..
+                }) => format!("{type_name}::{variant}"),
+                None => name.to_string(),
+            };
+
+            // Labeled arguments become struct-style patterns: `User { id }`.
+            if arguments.iter().any(|arg| arg.label.is_some()) {
+                let named = arguments
+                    .iter()
+                    .filter(|arg| arg.label.is_some())
+                    .map(|arg| {
+                        let label = arg.label.as_ref().expect("filtered above");
+                        Ok(format!("{label}: {}", pattern_to_rust(&arg.value, ctx)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("{path} {{ {} }}", named.join(", ")))
+            } else if args.is_empty() {
+                Ok(path)
+            } else {
+                Ok(format!("{path}({})", args.join(", ")))
+            }
         }
         other => bail!("pattern not supported in Milestone 1: {other:?}"),
     }
 }
 
-fn type_to_rust(ty: &TypeAst) -> Result<String> {
+fn type_to_rust(ty: &TypeAst, params: &HashMap<String, String>) -> Result<String> {
     match ty {
         TypeAst::Constructor(TypeAstConstructor {
             name, arguments, ..
@@ -429,7 +754,7 @@ fn type_to_rust(ty: &TypeAst) -> Result<String> {
             };
             let args = arguments
                 .iter()
-                .map(type_to_rust)
+                .map(|a| type_to_rust(a, params))
                 .collect::<Result<Vec<_>>>()?;
 
             let (base, arity) = match type_name {
@@ -456,6 +781,22 @@ fn type_to_rust(ty: &TypeAst) -> Result<String> {
                 Ok(format!("{base}<{}>", args.join(", ")))
             }
         }
+        TypeAst::Var(var) => match params.get(var.name.as_str()) {
+            Some(generic) => Ok(generic.clone()),
+            None => bail!(
+                "type parameter `{}` is not declared; \
+                 generic functions are not supported in Milestone 1",
+                var.name
+            ),
+        },
+        TypeAst::Tuple(tuple) => {
+            let elements = tuple
+                .elements
+                .iter()
+                .map(|element| type_to_rust(element, params))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("({})", elements.join(", ")))
+        }
         other => bail!("type not supported in Milestone 1: {other:?}"),
     }
 }
@@ -472,13 +813,21 @@ fn is_string_type(ty: &TypeAst) -> bool {
     )
 }
 
-/// True/False prelude constructors used as expressions become Rust booleans.
-fn var_to_rust(name: &str) -> String {
-    match name {
-        "True" => "true".to_string(),
-        "False" => "false".to_string(),
-        other => other.to_string(),
+/// `Var` expressions: prelude constructors become Rust values, constructors of
+/// local types become qualified (`Color::Red`), anything else is a variable.
+fn var_to_rust(name: &str, ctx: &Context) -> String {
+    if let Some(prelude) = prelude_constructor(name) {
+        return prelude.to_string();
     }
+    if let Some(ref_) = ctx.constructors.get(name) {
+        return match ref_ {
+            ConstructorRef::Struct { type_name, .. } => type_name.clone(),
+            ConstructorRef::Variant {
+                type_name, variant, ..
+            } => format!("{type_name}::{variant}"),
+        };
+    }
+    name.to_string()
 }
 
 /// Escape a Gleam string literal body as a Rust string literal body.
@@ -685,5 +1034,93 @@ pub fn thousand() -> Int {
         .unwrap();
         assert!(code.contains("0xFFi64"));
         assert!(code.contains("1_000i64"));
+    }
+
+    #[test]
+    fn generates_enum_and_match() {
+        let code = compile(
+            r##"
+pub type Color {
+  Red
+  Green
+}
+
+pub fn hex(color: Color) -> String {
+  case color {
+    Red -> "#f00"
+    Green -> "#0f0"
+  }
+}
+"##,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            "pub enum Color {\n    Red,\n    Green,\n}\n\npub fn hex(\n    color: Color\n) -> String {\n    match color {\n        Color::Red => \"#f00\".to_string(),\n        Color::Green => \"#0f0\".to_string(),\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn generates_struct_with_named_construction_and_field_access() {
+        let code = compile(
+            r#"
+pub type User {
+  User(id: Int, name: String)
+}
+
+pub fn rename(user: User, new_name: String) -> User {
+  User(id: user.id, name: new_name)
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            "pub struct User {\n    pub id: i64,\n    pub name: String,\n}\n\npub fn rename(\n    user: User,\n    new_name: String\n) -> User {\n    User { id: user.id, name: new_name }\n}\n"
+        );
+    }
+
+    #[test]
+    fn generates_generic_type() {
+        let code = compile(
+            r#"
+pub type Box(a) {
+  Box(value: a)
+}
+
+pub fn double(boxed: Box(Int)) -> Box(Int) {
+  Box(value: boxed.value * 2)
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            "pub struct Box<T> {\n    pub value: T,\n}\n\npub fn double(\n    boxed: Box<i64>\n) -> Box<i64> {\n    Box { value: boxed.value * 2i64 }\n}\n"
+        );
+    }
+
+    #[test]
+    fn matches_enum_variant_with_data() {
+        let code = compile(
+            r#"
+pub type Shape {
+  Circle(Float)
+  Rectangle(Float, Float)
+}
+
+pub fn area(shape: Shape) -> Float {
+  case shape {
+    Circle(radius) -> 3.14 *. radius
+    Rectangle(w, h) -> w *. h
+  }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            "pub enum Shape {\n    Circle(f64),\n    Rectangle(f64, f64),\n}\n\npub fn area(\n    shape: Shape\n) -> f64 {\n    match shape {\n        Shape::Circle(radius) => 3.14 * radius,\n        Shape::Rectangle(w, h) => w * h,\n    }\n}\n"
+        );
     }
 }
