@@ -3,8 +3,12 @@
 //! Walks the upstream Gleam AST and emits idiomatic Rust source text.
 //!
 //! Milestone 1 operates on the **untyped** AST (`gleam_core::ast::UntypedModule`)
-//! for a well-annotated subset of Gleam. The typed path (type-driven codegen)
-//! lands in Milestone 2.
+//! for a well-annotated subset of Gleam. The typed path (`typed` module,
+//! type-driven codegen) lands in Milestone 2.
+
+mod typed;
+
+pub use typed::generate_typed_module;
 
 use std::collections::{HashMap, HashSet};
 
@@ -105,15 +109,15 @@ pub fn generate_module(module: &UntypedModule) -> Result<String> {
 /// The untyped AST makes `module.Function` and `record.field` look identical
 /// (`FieldAccess`), and bare constructor names are just `Var`s. We resolve the
 /// ambiguity from the module's imports and type definitions.
-struct Context {
+pub(crate) struct Context {
     /// Names used to qualify members of imported modules (module name or alias).
-    modules: HashSet<String>,
+    pub(crate) modules: HashSet<String>,
     /// Bare constructor name -> how to render it (struct or enum variant).
-    constructors: HashMap<String, ConstructorRef>,
+    pub(crate) constructors: HashMap<String, ConstructorRef>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
-enum ConstructorRef {
+pub(crate) enum ConstructorRef {
     /// A single-constructor type rendered as a Rust struct.
     Struct {
         type_name: String,
@@ -128,7 +132,7 @@ enum ConstructorRef {
 }
 
 impl Context {
-    fn from_module(module: &UntypedModule) -> Self {
+    pub(crate) fn from_module(module: &UntypedModule) -> Self {
         let mut ctx = Self {
             modules: HashSet::new(),
             constructors: HashMap::new(),
@@ -152,9 +156,32 @@ impl Context {
         ctx
     }
 
-    fn register_type(&mut self, ty: &gleam_core::ast::CustomType<()>) {
+    /// Build a context from a typed module's imports and custom types.
+    pub(crate) fn from_typed(
+        imports: &[gleam_core::ast::TypedImport],
+        custom_types: &[gleam_core::ast::TypedCustomType],
+    ) -> Self {
+        let mut ctx = Self {
+            modules: HashSet::new(),
+            constructors: HashMap::new(),
+        };
+
+        for import in imports {
+            if let Some(name) = import.used_name() {
+                ctx.modules.insert(name.to_string());
+            }
+        }
+
+        for ty in custom_types {
+            ctx.register_type(ty);
+        }
+
+        ctx
+    }
+
+    pub(crate) fn register_type<T>(&mut self, ty: &gleam_core::ast::CustomType<T>) {
         let type_name = ty.name.to_string();
-        let fields = |constructor: &gleam_core::ast::RecordConstructor<()>| {
+        let fields = |constructor: &gleam_core::ast::RecordConstructor<T>| {
             constructor
                 .arguments
                 .iter()
@@ -612,7 +639,7 @@ fn binop_to_rust(
     Ok(format!("{left} {symbol} {right}"))
 }
 
-fn binop_symbol(operator: &BinOp) -> &'static str {
+pub(crate) fn binop_symbol(operator: &BinOp) -> &'static str {
     match operator {
         BinOp::And => "&&",
         BinOp::Or => "||",
@@ -1101,7 +1128,7 @@ fn var_to_rust(name: &str, ctx: &Context) -> String {
 }
 
 /// Escape a Gleam string literal body as a Rust string literal body.
-fn escape_string(value: &str) -> String {
+pub(crate) fn escape_string(value: &str) -> String {
     let escaped = value
         .chars()
         .flat_map(|c| match c {
@@ -1141,20 +1168,20 @@ fn variant_name(expr: &UntypedExpr) -> String {
 }
 
 /// A small indentation-aware source buffer.
-struct Emitter {
+pub(crate) struct Emitter {
     output: String,
     depth: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl Emitter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             output: String::new(),
             depth: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
     }
 
-    fn push_line(&mut self, line: impl AsRef<str>) {
+    pub(crate) fn push_line(&mut self, line: impl AsRef<str>) {
         let indent = "    ".repeat(self.depth.get());
         let body = line
             .as_ref()
@@ -1174,7 +1201,7 @@ impl Emitter {
         self.output.push('\n');
     }
 
-    fn push_line_indented(&mut self, line: impl AsRef<str>) {
+    pub(crate) fn push_line_indented(&mut self, line: impl AsRef<str>) {
         for _ in 0..(self.depth.get() + 1) {
             self.output.push_str("    ");
         }
@@ -1182,19 +1209,28 @@ impl Emitter {
         self.output.push('\n');
     }
 
-    fn newline(&mut self) {
+    pub(crate) fn newline(&mut self) {
         self.output.push('\n');
     }
 
-    fn indent(&self) -> IndentGuard {
+    pub(crate) fn indent(&self) -> IndentGuard {
         self.depth.set(self.depth.get() + 1);
         IndentGuard {
             depth: std::rc::Rc::clone(&self.depth),
         }
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         self.output
+    }
+
+    /// Like [`finish`](Self::finish) but without the trailing newline, for
+    /// expressions embedded inside another line (e.g. a closure argument).
+    pub(crate) fn finish_inline(self) -> String {
+        self.output
+            .strip_suffix('\n')
+            .unwrap_or(&self.output)
+            .to_string()
     }
 }
 

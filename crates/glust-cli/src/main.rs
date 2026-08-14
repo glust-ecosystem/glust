@@ -95,10 +95,7 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
     // One Rust module per Gleam module, plus a `lib.rs` declaring them all.
     let mut lib = String::new();
     for path in &sources {
-        let parsed =
-            glust_parser::parse_file(path).with_context(|| format!("parse {}", path.as_str()))?;
-        let rust = glust_codegen::generate_module(&parsed.module)
-            .with_context(|| format!("codegen {}", path.as_str()))?;
+        let rust = transpile(path)?;
         let module = module_name(path, &root);
         lib.push_str(&format!("mod {module};\n"));
         fs::write(src_dir.join(format!("{module}.rs")), rust)
@@ -124,6 +121,29 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
         build_dir.as_str()
     );
     Ok(())
+}
+
+/// Transpile a single Gleam module to Rust source.
+///
+/// Milestone 2 uses the type-checked pipeline (`parse_and_infer` + typed
+/// codegen). When type analysis fails — e.g. cross-module imports, which are
+/// not resolved yet — fall back to the untyped Milestone 1 pipeline.
+fn transpile(path: &Utf8PathBuf) -> Result<String> {
+    match glust_parser::parse_and_infer(path) {
+        Ok(module) => glust_codegen::generate_typed_module(&module)
+            .with_context(|| format!("typed codegen {}", path.as_str())),
+        Err(infer_error) => {
+            info!(
+                "{}: type analysis unavailable ({}); using untyped Milestone 1 codegen",
+                path.as_str(),
+                infer_error.to_string().lines().next().unwrap_or_default()
+            );
+            let parsed = glust_parser::parse_file(path)
+                .with_context(|| format!("parse {}", path.as_str()))?;
+            glust_codegen::generate_module(&parsed.module)
+                .with_context(|| format!("codegen {}", path.as_str()))
+        }
+    }
 }
 
 /// Recursively collect `.gleam` files under `root`, skipping hidden/build dirs.

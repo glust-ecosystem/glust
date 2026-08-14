@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use camino::Utf8PathBuf;
-use glust_codegen::generate_module;
-use glust_parser::parse_file;
+use glust_codegen::{generate_module, generate_typed_module};
+use glust_parser::{parse_and_infer, parse_file};
 
 const FIXTURES_DIR: &str = "tests/fixtures";
 
@@ -69,6 +69,13 @@ fn fixtures_compile() {
     );
 
     for path in &fixtures {
+        // `typed*` fixtures are the typed pipeline's responsibility.
+        if path
+            .file_name()
+            .is_some_and(|name| name.starts_with("typed"))
+        {
+            continue;
+        }
         let name = path
             .file_stem()
             .expect("fixture has a file name")
@@ -93,4 +100,41 @@ fn fixture_files_exist_alongside_goldens() {
     // documenting the exact generated output (checked in the codegen unit
     // tests); at minimum the fixtures directory must be non-empty.
     let _ = Path::new(FIXTURES_DIR);
+}
+
+#[test]
+fn typed_fixtures_compile() {
+    // Milestone 2 fixtures go through the type-checked pipeline (parse +
+    // infer + typed codegen) and must compile cleanly with `cargo check`.
+    let fixtures = fixture_paths();
+    let typed = fixtures
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.starts_with("typed"))
+        })
+        .collect::<Vec<_>>();
+
+    assert!(
+        !typed.is_empty(),
+        "expected typed* fixtures under {FIXTURES_DIR}"
+    );
+
+    for path in &typed {
+        let name = path
+            .file_stem()
+            .expect("fixture has a file name")
+            .replace('-', "_");
+        let module = parse_and_infer(path).unwrap_or_else(|e| panic!("infer {}: {e}", path));
+        let rust = generate_typed_module(&module)
+            .unwrap_or_else(|e| panic!("typed codegen {}: {e}", path));
+
+        let crate_dir = CheckedCrate::new(&name, &rust);
+        if let Err(stderr) = crate_dir.check() {
+            panic!(
+                "generated Rust for {} failed `cargo check`:\n--- generated code ---\n{}\n--- cargo stderr ---\n{}",
+                path, rust, stderr
+            );
+        }
+    }
 }

@@ -8,3 +8,5 @@ license.workspace = true
 anyhow.workspace = true
 camino = "1.1"
 gleam-core.workspace = true
+im = "15"
+src-span = { git = "https://github.com/gleam-lang/gleam", rev = "c6333e5bc" }
