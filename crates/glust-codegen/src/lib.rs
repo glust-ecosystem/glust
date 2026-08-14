@@ -8,7 +8,7 @@
 
 mod typed;
 
-pub use typed::generate_typed_module;
+pub use typed::{generate_typed_module, generate_typed_package};
 
 use std::collections::{HashMap, HashSet};
 
@@ -114,6 +114,12 @@ pub(crate) struct Context {
     pub(crate) modules: HashSet<String>,
     /// Bare constructor name -> how to render it (struct or enum variant).
     pub(crate) constructors: HashMap<String, ConstructorRef>,
+    /// The name of the module being generated, to distinguish local types
+    /// from imported ones when rendering qualified names.
+    pub(crate) current_module: String,
+    /// Type interfaces of every module in the package, keyed by Gleam module
+    /// name (`my/mod`), used to resolve imported record fields and variants.
+    pub(crate) interfaces: HashMap<String, gleam_core::type_::ModuleInterface>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -136,6 +142,8 @@ impl Context {
         let mut ctx = Self {
             modules: HashSet::new(),
             constructors: HashMap::new(),
+            current_module: String::new(),
+            interfaces: HashMap::new(),
         };
 
         for targeted in &module.definitions {
@@ -156,14 +164,19 @@ impl Context {
         ctx
     }
 
-    /// Build a context from a typed module's imports and custom types.
+    /// Build a context from a typed module's name, imports, custom types and
+    /// the package's module interfaces.
     pub(crate) fn from_typed(
+        module_name: &str,
         imports: &[gleam_core::ast::TypedImport],
         custom_types: &[gleam_core::ast::TypedCustomType],
+        interfaces: &HashMap<String, gleam_core::type_::ModuleInterface>,
     ) -> Self {
         let mut ctx = Self {
             modules: HashSet::new(),
             constructors: HashMap::new(),
+            current_module: module_name.to_string(),
+            interfaces: interfaces.clone(),
         };
 
         for import in imports {

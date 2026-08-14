@@ -6,10 +6,11 @@
 use std::path::Path;
 
 use camino::Utf8PathBuf;
-use glust_codegen::{generate_module, generate_typed_module};
-use glust_parser::{parse_and_infer, parse_file};
+use glust_codegen::{generate_module, generate_typed_module, generate_typed_package};
+use glust_parser::{infer_package, parse_and_infer, parse_file};
 
 const FIXTURES_DIR: &str = "tests/fixtures";
+const FIXTURES_PKG_DIR: &str = "tests/fixtures_pkg";
 
 fn fixture_paths() -> Vec<Utf8PathBuf> {
     let mut paths = std::fs::read_dir(FIXTURES_DIR)
@@ -136,5 +137,49 @@ fn typed_fixtures_compile() {
                 path, rust, stderr
             );
         }
+    }
+}
+
+#[test]
+fn typed_multi_module_package_compiles() {
+    // Cross-module inference + typed codegen for a package of several modules
+    // that import each other (Milestone 2 cross-module milestone).
+    let root = Utf8PathBuf::from_path_buf(
+        std::fs::canonicalize(FIXTURES_PKG_DIR).expect("fixtures_pkg exists"),
+    )
+    .expect("fixtures_pkg path is UTF-8");
+    let sources = std::fs::read_dir(root.join("src"))
+        .expect("read fixtures_pkg/src")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| Utf8PathBuf::from_path_buf(entry.path()).expect("fixture path is UTF-8"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gleam"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        sources.len(),
+        3,
+        "expected shapes, runner and plain modules"
+    );
+
+    let modules = infer_package(&sources, &root).unwrap_or_else(|e| panic!("infer_package: {e}"));
+    let generated =
+        generate_typed_package(&modules).unwrap_or_else(|e| panic!("typed codegen: {e}"));
+
+    let crate_dir = CheckedCrate::new("fixtures_pkg", "");
+    let src = crate_dir.dir.path().join("src");
+    let mut lib = String::new();
+    for (name, rust) in &generated {
+        lib.push_str(&format!("mod {name};\n"));
+        std::fs::write(src.join(format!("{name}.rs")), rust).expect("write generated module");
+    }
+    std::fs::write(src.join("lib.rs"), lib).expect("write lib.rs");
+
+    if let Err(stderr) = crate_dir.check() {
+        let all = generated
+            .iter()
+            .map(|(name, code)| format!("--- {name}.rs ---\n{code}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!("generated package failed `cargo check`:\n{all}\n--- cargo stderr ---\n{stderr}");
     }
 }

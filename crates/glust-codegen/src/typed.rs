@@ -11,24 +11,75 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use gleam_core::ast::{
-    BinOp, CallArg, ClauseGuard, Constant, MultiPattern, Pattern, Publicity, Statement, TypedExpr,
-    TypedFunction, TypedModule, TypedStatement,
+    Assignment, AssignmentKind, BinOp, CallArg, ClauseGuard, Constant, MultiPattern, Pattern,
+    Publicity, Statement, TypedExpr, TypedFunction, TypedModule, TypedStatement,
 };
 use gleam_core::type_::{Type, TypeVar};
 
 use crate::{binop_symbol, escape_string, var_to_rust, ConstructorRef, Context, Emitter};
 
 /// Generate Rust source for a fully typed Gleam module.
+///
+/// Standalone entry point used by tests and single-module builds; the
+/// `interfaces` map is empty so cross-module record resolution is unavailable.
 pub fn generate_typed_module(module: &TypedModule) -> Result<String> {
+    generate_typed_module_inner(module, &HashMap::new())
+}
+
+/// Generate Rust for every module of a package, resolving imported types and
+/// record fields against the package's module interfaces.
+///
+/// Returns `(rust module name, source)` pairs.
+pub fn generate_typed_package(modules: &[(String, TypedModule)]) -> Result<Vec<(String, String)>> {
+    let mut interfaces = HashMap::new();
+    for (name, module) in modules {
+        interfaces.insert(name.clone(), module.type_info.clone());
+    }
+
+    modules
+        .iter()
+        .map(|(name, module)| {
+            let rust = generate_typed_module_inner(module, &interfaces)?;
+            Ok((name.replace('/', "_"), rust))
+        })
+        .collect()
+}
+
+fn generate_typed_module_inner(
+    module: &TypedModule,
+    interfaces: &HashMap<String, gleam_core::type_::ModuleInterface>,
+) -> Result<String> {
     let ctx = Context::from_typed(
+        module.name.as_str(),
         &module.definitions.imports,
         &module.definitions.custom_types,
+        interfaces,
     );
 
     let mut out = Emitter::new();
 
+    // Imported modules are emitted as sibling `mod` items in `main.rs`, so a
+    // Gleam `import my/mod as m` becomes `use crate::my_mod as m;`.
+    for import in &module.definitions.imports {
+        let module = import.module.as_str();
+        if module == "gleam" || module.starts_with("gleam/") {
+            continue;
+        }
+        let rust_name = module.replace("/", "_");
+        match import.used_name() {
+            Some(alias) if alias.as_str() != rust_name => {
+                out.push_line(format!("use crate::{rust_name} as {alias};"));
+            }
+            Some(_) => out.push_line(format!("use crate::{rust_name};")),
+            None => {}
+        }
+    }
+    if !module.definitions.imports.is_empty() {
+        out.newline();
+    }
+
     for ty in &module.definitions.custom_types {
-        generate_custom_type(&mut out, ty)?;
+        generate_custom_type(&mut out, ty, &ctx.current_module)?;
         out.newline();
     }
 
@@ -45,7 +96,11 @@ pub fn generate_typed_module(module: &TypedModule) -> Result<String> {
     Ok(out.finish())
 }
 
-fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::TypedCustomType) -> Result<()> {
+fn generate_custom_type(
+    out: &mut Emitter,
+    ty: &gleam_core::ast::TypedCustomType,
+    current_module: &str,
+) -> Result<()> {
     let publicity = match ty.publicity {
         Publicity::Public => "pub ",
         Publicity::Private | Publicity::Internal { .. } => "",
@@ -68,7 +123,7 @@ fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::TypedCustomType
             {
                 let _indent = out.indent();
                 for arg in &constructor.arguments {
-                    let (label, ty) = labelled_arg_type(arg, &params)?;
+                    let (label, ty) = labelled_arg_type(arg, &params, current_module)?;
                     out.push_line(format!("{publicity}{label}: {ty},"));
                 }
             }
@@ -102,7 +157,7 @@ fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::TypedCustomType
             let fields = constructor
                 .arguments
                 .iter()
-                .map(|arg| rust_type_params(&arg.type_, &params))
+                .map(|arg| rust_type_params(&arg.type_, &params, current_module))
                 .collect::<Result<Vec<_>>>()?;
             out.push_line(format!("{}({}),", constructor.name, fields.join(", ")));
         }
@@ -147,9 +202,23 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         .unwrap_or_default();
 
     // Generic type variables are renamed `T`, `U`, ... in order of first
-    // appearance while rendering the signature, and the same map is reused for
-    // the body so closure argument types stay consistent.
+    // appearance in the signature, and every function that mentions them must
+    // declare them: `pub fn identity<T>(x: T) -> T`.
+    let signature_ids = collect_signature_ids(function);
     let mut generics = HashMap::new();
+    let generic_names = signature_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            generic_letter(i, &mut generics, *id);
+            generics[id].clone()
+        })
+        .collect::<Vec<_>>();
+    let generic_decl = if generic_names.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", generic_names.join(", "))
+    };
 
     let args = function
         .arguments
@@ -159,15 +228,20 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
                 .get_variable_name()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "_".to_string());
-            let ty = rust_type(&arg.type_, &mut generics, true)?;
+            let ty = rust_type(&arg.type_, &mut generics, true, &ctx.current_module)?;
             Ok(format!("{name}: {ty}"))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let return_ty = rust_type(&function.return_type, &mut generics, false)?;
+    let return_ty = rust_type(
+        &function.return_type,
+        &mut generics,
+        false,
+        &ctx.current_module,
+    )?;
 
     out.push_line(format!(
-        "{publicity}fn {name}({}) -> {return_ty} {{",
+        "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
         args.join(", ")
     ));
     {
@@ -176,6 +250,49 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     }
     out.push_line("}");
     Ok(())
+}
+
+/// Collect the generic type-variable ids mentioned in a function's signature,
+/// in deterministic (traversal) order.
+fn collect_signature_ids(function: &TypedFunction) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for arg in &function.arguments {
+        collect_type_ids(&arg.type_, &mut ids);
+    }
+    collect_type_ids(&function.return_type, &mut ids);
+    ids
+}
+
+/// Push the generic/unbound type-variable ids in `ty` onto `ids` (no dupes).
+fn collect_type_ids(ty: &Type, ids: &mut Vec<u64>) {
+    match ty {
+        Type::Named { arguments, .. } => {
+            for argument in arguments {
+                collect_type_ids(argument, ids);
+            }
+        }
+        Type::Fn {
+            arguments, return_, ..
+        } => {
+            for argument in arguments {
+                collect_type_ids(argument, ids);
+            }
+            collect_type_ids(return_, ids);
+        }
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Generic { id } | TypeVar::Unbound { id } => {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+            TypeVar::Link { type_ } => collect_type_ids(type_, ids),
+        },
+        Type::Tuple { elements, .. } => {
+            for element in elements {
+                collect_type_ids(element, ids);
+            }
+        }
+    }
 }
 
 fn emit_statements(
@@ -193,6 +310,12 @@ fn emit_statements(
                 out.push_line(format!("{code}{sep}"));
             }
             Statement::Assignment(assignment) => {
+                // `let assert pattern = value` needs refutable-pattern handling
+                // and consumes the rest of the block into a `match` arm.
+                if assignment.kind.is_assert() {
+                    emit_assert(out, assignment, &statements[i + 1..], generics, ctx)?;
+                    break;
+                }
                 let pattern = pattern_to_rust(&assignment.pattern, ctx)?;
                 let value = expr_to_rust(&assignment.value, generics, ctx)?;
                 let sep = if i == last { "" } else { ";" };
@@ -201,19 +324,94 @@ fn emit_statements(
             Statement::Use(use_) => {
                 // In the typed AST `use` is already desugared into a call whose
                 // last argument is an `Fn` closure holding the rest of the block.
-                let TypedExpr::Call { fun, arguments, .. } = use_.call.as_ref() else {
+                let TypedExpr::Call {
+                    fun,
+                    arguments,
+                    type_,
+                    ..
+                } = use_.call.as_ref()
+                else {
                     bail!("unexpected `use` shape: expected a function call");
                 };
-                let code = render_call(fun, arguments, generics, ctx)?;
+                let code = render_call(fun, arguments, type_, generics, ctx)?;
                 let sep = if i == last { "" } else { ";" };
                 out.push_line(format!("{code}{sep}"));
             }
-            Statement::Assert(_) => {
-                bail!("`let assert` is not supported in Milestone 2 yet")
+            Statement::Assert(assert) => {
+                // `assert bool_expr` — a plain boolean assertion.
+                let value = expr_to_rust(&assert.value, generics, ctx)?;
+                let message = match &assert.message {
+                    Some(TypedExpr::String { value, .. }) => {
+                        format!("assertion failed: {}", value)
+                    }
+                    Some(_) => bail!("dynamic `assert` messages are not supported yet"),
+                    None => "assertion failed".to_string(),
+                };
+                let sep = if i == last { "" } else { ";" };
+                out.push_line(format!("if !({value}) {{ panic!(\"{message}\") }}{sep}"));
             }
         }
     }
     Ok(())
+}
+
+/// Render `let assert pattern = value`, restructuring the rest of the block
+/// into the successful `match` arm so the pattern's bindings stay in scope.
+fn emit_assert(
+    out: &mut Emitter,
+    assignment: &Assignment<Arc<Type>, TypedExpr>,
+    rest: &[TypedStatement],
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<()> {
+    let value = expr_to_rust(&assignment.value, generics, ctx)?;
+    let message = match &assignment.kind {
+        AssignmentKind::Assert { message, .. } => message,
+        _ => unreachable!("called for a non-assert assignment"),
+    };
+    let panic_message = match message {
+        Some(TypedExpr::String { value, .. }) => format!("assertion failed: {value}"),
+        Some(_) => bail!("dynamic `assert` messages are not supported yet"),
+        None => "assertion failed".to_string(),
+    };
+    let pattern = pattern_to_rust(&assignment.pattern, ctx)?;
+
+    // Irrefutable patterns are plain `let` bindings.
+    if pattern_is_irrefutable(&assignment.pattern) {
+        out.push_line(format!("let {pattern} = {value};"));
+        return emit_statements(out, rest, generics, ctx);
+    }
+
+    // Refutable patterns: `match` on the value, panicking on failure.
+    out.push_line(format!("match {value} {{"));
+    {
+        let _indent = out.indent();
+        if rest.is_empty() {
+            out.push_line(format!("{pattern} => {{}},"));
+        } else {
+            let mut arm = Emitter::new();
+            arm.push_line(format!("{pattern} => {{"));
+            {
+                let _indent = arm.indent();
+                emit_statements(&mut arm, rest, generics, ctx)?;
+            }
+            arm.push_line("},");
+            out.push_line(arm.finish_inline());
+        }
+        out.push_line(format!("_ => panic!(\"{panic_message}\"),"));
+    }
+    out.push_line("}");
+    Ok(())
+}
+
+/// Whether a pattern binds without the possibility of failing.
+fn pattern_is_irrefutable(pattern: &Pattern<Arc<Type>>) -> bool {
+    match pattern {
+        Pattern::Variable { .. } | Pattern::Discard { .. } => true,
+        Pattern::Assign { pattern, .. } => pattern_is_irrefutable(pattern),
+        Pattern::Tuple { elements, .. } => elements.iter().all(pattern_is_irrefutable),
+        _ => false,
+    }
 }
 
 fn expr_to_rust(
@@ -275,7 +473,7 @@ fn expr_to_rust(
                         .get_variable_name()
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "_".to_string());
-                    let ty = rust_type(&arg.type_, generics, false)?;
+                    let ty = rust_type(&arg.type_, generics, false, &ctx.current_module)?;
                     Ok(format!("{name}: {ty}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -289,16 +487,34 @@ fn expr_to_rust(
             Ok(out.finish_inline())
         }
         TypedExpr::List { elements, tail, .. } => {
-            if tail.is_some() {
-                bail!("list cons `[head, ..tail]` is not supported yet");
-            }
             let items = elements
                 .iter()
                 .map(|e| expr_to_rust(e, generics, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!("vec![{}]", items.join(", ")))
+            match tail {
+                // `[1, 2, ..rest]` cons the tail onto the built list.
+                Some(tail) => {
+                    let rest = expr_to_rust(tail, generics, ctx)?;
+                    let mut out = Emitter::new();
+                    out.push_line("{");
+                    {
+                        let _indent = out.indent();
+                        out.push_line(format!("let mut __cons = vec![{}];", items.join(", ")));
+                        out.push_line(format!("__cons.extend({rest});"));
+                        out.push_line("__cons");
+                    }
+                    out.push_line("}");
+                    Ok(out.finish_inline())
+                }
+                None => Ok(format!("vec![{}]", items.join(", "))),
+            }
         }
-        TypedExpr::Call { fun, arguments, .. } => render_call(fun, arguments, generics, ctx),
+        TypedExpr::Call {
+            fun,
+            arguments,
+            type_,
+            ..
+        } => render_call(fun, arguments, type_, generics, ctx),
         TypedExpr::BinOp {
             operator,
             left,
@@ -322,8 +538,17 @@ fn expr_to_rust(
         TypedExpr::ModuleSelect {
             module_alias,
             label,
+            type_,
             ..
-        } => Ok(format!("{module_alias}::{label}")),
+        } => {
+            // An imported record constructor used as a value, e.g. `p.Red`
+            // (a bare enum variant), resolves to its full Rust path.
+            if let Some(info) = record_info(label, type_, ctx) {
+                Ok(info.path)
+            } else {
+                Ok(format!("{module_alias}::{label}"))
+            }
+        }
         TypedExpr::Tuple { elements, .. } => {
             let items = elements
                 .iter()
@@ -378,6 +603,7 @@ fn expr_to_rust(
             updated_record_assigned_name,
             constructor,
             arguments,
+            type_,
             ..
         } => match updated_record_assigned_name {
             // When the typer assigned the record to a fresh variable, emit the
@@ -389,13 +615,13 @@ fn expr_to_rust(
                     let _indent = out.indent();
                     let record = expr_to_rust(updated_record, generics, ctx)?;
                     out.push_line(format!("let {name} = {record};"));
-                    let call = render_call(constructor, arguments, generics, ctx)?;
+                    let call = render_call(constructor, arguments, type_, generics, ctx)?;
                     out.push_line(call);
                 }
                 out.push_line("}");
                 Ok(out.finish_inline())
             }
-            None => render_call(constructor, arguments, generics, ctx),
+            None => render_call(constructor, arguments, type_, generics, ctx),
         },
         TypedExpr::NegateBool { value, .. } => {
             Ok(format!("!({})", expr_to_rust(value, generics, ctx)?))
@@ -413,6 +639,7 @@ fn expr_to_rust(
 fn render_call(
     fun: &TypedExpr,
     arguments: &[CallArg<TypedExpr>],
+    call_type: &Type,
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
@@ -425,8 +652,15 @@ fn render_call(
                 .collect::<Result<Vec<_>>>()?;
             return Ok(format!("{prelude}({})", args.join(", ")));
         }
-        if let Some(ref_) = ctx.constructors.get(name.as_str()) {
-            return constructor_call_to_rust(ref_, arguments, generics, ctx);
+        if let Some(info) = record_info(name, call_type, ctx) {
+            return record_call_to_rust(&info, arguments, generics, ctx);
+        }
+    }
+
+    // An imported constructor call, e.g. `p.Point(x, y)`.
+    if let TypedExpr::ModuleSelect { label, .. } = fun {
+        if let Some(info) = record_info(label, call_type, ctx) {
+            return record_call_to_rust(&info, arguments, generics, ctx);
         }
     }
 
@@ -438,43 +672,116 @@ fn render_call(
     Ok(format!("{fun}({})", args.join(", ")))
 }
 
-fn constructor_call_to_rust(
-    ref_: &ConstructorRef,
-    arguments: &[CallArg<TypedExpr>],
-    generics: &mut HashMap<u64, String>,
-    ctx: &Context,
-) -> Result<String> {
-    let (path, fields) = match ref_ {
-        ConstructorRef::Struct { type_name, fields } => (type_name.clone(), fields),
+/// How a record constructor must be rendered in Rust: its full path and the
+/// ordered labels of its fields.
+struct RecordInfo {
+    /// `Point`, `crate::point::Point`, or `crate::point::Color::Red`.
+    path: String,
+    /// Field labels in declaration order; `None` for tuple-style fields.
+    fields: Vec<Option<String>>,
+}
+
+/// Resolve a record constructor to its Rust path and field labels.
+///
+/// Local constructors come from the module's own type definitions; imported
+/// ones are resolved through the package's module interfaces.
+fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<RecordInfo> {
+    let Type::Named { module, name, .. } = type_ else {
+        return None;
+    };
+    if module.as_str() == ctx.current_module {
+        return local_record_info(constructor_name, ctx);
+    }
+    let interface = ctx.interfaces.get(module.as_str())?;
+    let constructors = interface.types_value_constructors.get(name.as_str())?;
+    let rust_module = module.replace("/", "_");
+
+    if constructors.variants.len() == 1 {
+        let variant = &constructors.variants[0];
+        (variant.name == constructor_name).then(|| RecordInfo {
+            path: format!("crate::{rust_module}::{name}"),
+            fields: variant
+                .parameters
+                .iter()
+                .map(|p| p.label.as_ref().map(|l| l.to_string()))
+                .collect(),
+        })
+    } else {
+        let variant = constructors
+            .variants
+            .iter()
+            .find(|variant| variant.name == constructor_name)?;
+        Some(RecordInfo {
+            path: format!("crate::{rust_module}::{name}::{constructor_name}"),
+            fields: variant
+                .parameters
+                .iter()
+                .map(|p| p.label.as_ref().map(|l| l.to_string()))
+                .collect(),
+        })
+    }
+}
+
+fn local_record_info(constructor_name: &str, ctx: &Context) -> Option<RecordInfo> {
+    let ref_ = ctx.constructors.get(constructor_name)?;
+    Some(match ref_ {
+        ConstructorRef::Struct { type_name, fields } => RecordInfo {
+            path: type_name.clone(),
+            fields: fields.clone(),
+        },
         ConstructorRef::Variant {
             type_name,
             variant,
             fields,
-        } => (format!("{type_name}::{variant}"), fields),
+        } => RecordInfo {
+            path: format!("{type_name}::{variant}"),
+            fields: fields.clone(),
+        },
+    })
+}
+
+/// Render a record construction. Positional arguments are paired with the
+/// field labels in declaration order, so `Point(1, 2)` becomes
+/// `Point { x: 1i64, y: 2i64 }`.
+fn record_call_to_rust(
+    info: &RecordInfo,
+    arguments: &[CallArg<TypedExpr>],
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let labelled = arguments.iter().any(|arg| arg.label.is_some());
+    let named = if labelled {
+        arguments
+            .iter()
+            .filter(|arg| arg.label.is_some())
+            .map(|arg| {
+                let label = arg.label.as_ref().expect("filtered above");
+                let code = expr_to_rust(&arg.value, generics, ctx)?;
+                Ok(format!("{label}: {code}"))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        info.fields
+            .iter()
+            .zip(arguments.iter())
+            .map(|(label, arg)| {
+                let code = expr_to_rust(&arg.value, generics, ctx)?;
+                match label {
+                    Some(label) => Ok(format!("{label}: {code}")),
+                    None => bail!("unlabelled argument to a record with unlabelled fields"),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?
     };
 
-    if arguments.iter().all(|arg| arg.label.is_none()) {
+    if info.fields.iter().any(|field| field.is_some()) {
+        Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
+    } else {
         let args = arguments
             .iter()
             .map(|arg| expr_to_rust(&arg.value, generics, ctx))
             .collect::<Result<Vec<_>>>()?;
-        return Ok(format!("{path}({})", args.join(", ")));
-    }
-
-    let named = arguments
-        .iter()
-        .filter(|arg| arg.label.is_some())
-        .map(|arg| {
-            let label = arg.label.as_ref().expect("filtered above");
-            let code = expr_to_rust(&arg.value, generics, ctx)?;
-            Ok(format!("{label}: {code}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    if fields.iter().any(|f| f.is_some()) {
-        Ok(format!("{path} {{ {} }}", named.join(", ")))
-    } else {
-        Ok(format!("{path}({})", named.join(", ")))
+        Ok(format!("{}({})", info.path, args.join(", ")))
     }
 }
 
@@ -653,9 +960,12 @@ fn pattern_to_rust(pattern: &Pattern<Arc<Type>>, ctx: &Context) -> Result<String
             Ok(format!("[{}]{rest}", items.join(", ")))
         }
         Pattern::Constructor {
-            name, arguments, ..
+            name,
+            arguments,
+            type_,
+            ..
         } => {
-            if let Some(prelude) = prelude_constructor(name) {
+            if let Some(prelude) = prelude_constructor(name.as_str()) {
                 if arguments.is_empty() {
                     return Ok(prelude.to_string());
                 }
@@ -666,18 +976,14 @@ fn pattern_to_rust(pattern: &Pattern<Arc<Type>>, ctx: &Context) -> Result<String
                 return Ok(format!("{prelude}({})", args.join(", ")));
             }
 
+            let Some(info) = record_info(name.as_str(), type_, ctx) else {
+                bail!("unknown constructor in pattern: {name}");
+            };
+
             let args = arguments
                 .iter()
                 .map(|arg| pattern_to_rust(&arg.value, ctx))
                 .collect::<Result<Vec<_>>>()?;
-
-            let path = match ctx.constructors.get(name.as_str()) {
-                Some(ConstructorRef::Struct { type_name, .. }) => type_name.clone(),
-                Some(ConstructorRef::Variant {
-                    type_name, variant, ..
-                }) => format!("{type_name}::{variant}"),
-                None => name.to_string(),
-            };
 
             if arguments.iter().any(|arg| arg.label.is_some()) {
                 let named = arguments
@@ -688,11 +994,26 @@ fn pattern_to_rust(pattern: &Pattern<Arc<Type>>, ctx: &Context) -> Result<String
                         Ok(format!("{label}: {}", pattern_to_rust(&arg.value, ctx)?))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Ok(format!("{path} {{ {} }}", named.join(", ")))
+                if info.fields.iter().any(|field| field.is_some()) {
+                    Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
+                } else {
+                    Ok(format!("{}({})", info.path, named.join(", ")))
+                }
             } else if args.is_empty() {
-                Ok(path)
+                Ok(info.path)
+            } else if info.fields.iter().any(|field| field.is_some()) {
+                let named = info
+                    .fields
+                    .iter()
+                    .zip(args)
+                    .map(|(label, code)| match label {
+                        Some(label) => Ok(format!("{label}: {code}")),
+                        None => bail!("unlabelled field in positional record pattern"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
             } else {
-                Ok(format!("{path}({})", args.join(", ")))
+                Ok(format!("{}({})", info.path, args.join(", ")))
             }
         }
         other => bail!("pattern not supported in Milestone 2: {other:?}"),
@@ -833,13 +1154,14 @@ fn is_string_ty(ty: &Type) -> bool {
 fn labelled_arg_type(
     arg: &gleam_core::ast::RecordConstructorArg<Arc<Type>>,
     generics: &HashMap<u64, String>,
+    current_module: &str,
 ) -> Result<(String, String)> {
     let label = arg
         .label
         .as_ref()
         .map(|(_, name)| name.to_string())
         .ok_or_else(|| anyhow::anyhow!("unlabelled struct field is not supported"))?;
-    let ty = rust_type_params(&arg.type_, generics)?;
+    let ty = rust_type_params(&arg.type_, generics, current_module)?;
     Ok((label, ty))
 }
 
@@ -870,7 +1192,12 @@ fn generic_letter(index: usize, map: &mut HashMap<u64, String>, id: u64) {
 /// Render a `Type` as a Rust type annotation, allocating generic letters as
 /// they are first encountered. `as_param` marks a top-level function parameter
 /// so function types become `impl Fn`, allowing capturing closures.
-fn rust_type(ty: &Type, generics: &mut HashMap<u64, String>, as_param: bool) -> Result<String> {
+fn rust_type(
+    ty: &Type,
+    generics: &mut HashMap<u64, String>,
+    as_param: bool,
+    current_module: &str,
+) -> Result<String> {
     match ty {
         Type::Named {
             name,
@@ -888,16 +1215,32 @@ fn rust_type(ty: &Type, generics: &mut HashMap<u64, String>, as_param: bool) -> 
                 ("Result", "gleam") => "Result",
                 ("Option", "gleam") => "Option",
                 ("BitArray", "gleam") => bail!("bit arrays are not supported yet"),
-                // User-defined types; cross-module qualification is a
-                // limitation for now.
-                (other, _) => other,
+                (other, _) if module.as_str() == current_module => other,
+                // Types from other modules are referenced by their original
+                // module path (`my/mod` → `crate::my_mod`), which is how the
+                // `mod` items are named in the generated `main.rs`.
+                (other, _) => {
+                    let rust_module = module.replace("/", "_");
+                    return if arguments.is_empty() {
+                        Ok(format!("crate::{rust_module}::{other}"))
+                    } else {
+                        let args = arguments
+                            .iter()
+                            .map(|a| rust_type(a, generics, false, current_module))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(format!(
+                            "crate::{rust_module}::{other}<{}>",
+                            args.join(", ")
+                        ))
+                    };
+                }
             };
             if arguments.is_empty() {
                 Ok(base.to_string())
             } else {
                 let args = arguments
                     .iter()
-                    .map(|a| rust_type(a, generics, false))
+                    .map(|a| rust_type(a, generics, false, current_module))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{base}<{}>", args.join(", ")))
             }
@@ -907,9 +1250,9 @@ fn rust_type(ty: &Type, generics: &mut HashMap<u64, String>, as_param: bool) -> 
         } => {
             let args = arguments
                 .iter()
-                .map(|a| rust_type(a, generics, false))
+                .map(|a| rust_type(a, generics, false, current_module))
                 .collect::<Result<Vec<_>>>()?;
-            let ret = rust_type(return_, generics, false)?;
+            let ret = rust_type(return_, generics, false, current_module)?;
             let head = if as_param { "impl Fn" } else { "fn" };
             Ok(format!("{head}({}) -> {ret}", args.join(", ")))
         }
@@ -923,12 +1266,12 @@ fn rust_type(ty: &Type, generics: &mut HashMap<u64, String>, as_param: bool) -> 
                     Ok(generics[id].clone())
                 }
             }
-            TypeVar::Link { type_ } => rust_type(type_, generics, as_param),
+            TypeVar::Link { type_ } => rust_type(type_, generics, as_param, current_module),
         },
         Type::Tuple { elements, .. } => {
             let items = elements
                 .iter()
-                .map(|a| rust_type(a, generics, false))
+                .map(|a| rust_type(a, generics, false, current_module))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }
@@ -937,7 +1280,11 @@ fn rust_type(ty: &Type, generics: &mut HashMap<u64, String>, as_param: bool) -> 
 
 /// Render a `Type` using a pre-computed generic map (custom type definitions
 /// and constants), without allocating new generic letters.
-fn rust_type_params(ty: &Type, generics: &HashMap<u64, String>) -> Result<String> {
+fn rust_type_params(
+    ty: &Type,
+    generics: &HashMap<u64, String>,
+    current_module: &str,
+) -> Result<String> {
     match ty {
         Type::Named {
             name,
@@ -955,14 +1302,29 @@ fn rust_type_params(ty: &Type, generics: &HashMap<u64, String>) -> Result<String
                 ("Result", "gleam") => "Result",
                 ("Option", "gleam") => "Option",
                 ("BitArray", "gleam") => bail!("bit arrays are not supported yet"),
-                (other, _) => other,
+                (other, _) if module.as_str() == current_module => other,
+                (other, _) => {
+                    let rust_module = module.replace("/", "_");
+                    return if arguments.is_empty() {
+                        Ok(format!("crate::{rust_module}::{other}"))
+                    } else {
+                        let args = arguments
+                            .iter()
+                            .map(|a| rust_type_params(a, generics, current_module))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(format!(
+                            "crate::{rust_module}::{other}<{}>",
+                            args.join(", ")
+                        ))
+                    };
+                }
             };
             if arguments.is_empty() {
                 Ok(base.to_string())
             } else {
                 let args = arguments
                     .iter()
-                    .map(|a| rust_type_params(a, generics))
+                    .map(|a| rust_type_params(a, generics, current_module))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{base}<{}>", args.join(", ")))
             }
@@ -972,9 +1334,9 @@ fn rust_type_params(ty: &Type, generics: &HashMap<u64, String>) -> Result<String
         } => {
             let args = arguments
                 .iter()
-                .map(|a| rust_type_params(a, generics))
+                .map(|a| rust_type_params(a, generics, current_module))
                 .collect::<Result<Vec<_>>>()?;
-            let ret = rust_type_params(return_, generics)?;
+            let ret = rust_type_params(return_, generics, current_module)?;
             Ok(format!("fn({}) -> {ret}", args.join(", ")))
         }
         Type::Var { type_ } => match &*type_.borrow() {
@@ -982,12 +1344,12 @@ fn rust_type_params(ty: &Type, generics: &HashMap<u64, String>) -> Result<String
                 Some(letter) => Ok(letter.clone()),
                 None => bail!("generic type variable {id} is not in scope for this definition"),
             },
-            TypeVar::Link { type_ } => rust_type_params(type_, generics),
+            TypeVar::Link { type_ } => rust_type_params(type_, generics, current_module),
         },
         Type::Tuple { elements, .. } => {
             let items = elements
                 .iter()
-                .map(|a| rust_type_params(a, generics))
+                .map(|a| rust_type_params(a, generics, current_module))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }
@@ -1021,7 +1383,9 @@ mod tests {
 
     #[test]
     fn coerces_strings_by_type() {
-        let code = compile("pub fn sign(n: Int) -> String {\n  case n {\n    0 -> \"zero\"\n    _ -> \"other\"\n  }\n}\n");
+        let code = compile(
+            "pub fn sign(n: Int) -> String {\n  case n {\n    0 -> \"zero\"\n    _ -> \"other\"\n  }\n}\n",
+        );
         assert!(code.contains("=> \"zero\".to_string()"), "{code}");
     }
 
@@ -1066,5 +1430,41 @@ mod tests {
             code.contains("pub const greeting: &'static str = \"hi\";"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn asserts_refutable_pattern_with_panic() {
+        let code = compile(
+            "pub fn get(pair: #(Int, Int)) -> Int {\n  let assert #(1, b) = pair\n  b\n}\n",
+        );
+        assert!(code.contains("match pair {"), "{code}");
+        assert!(code.contains("(1i64, b) => {"), "{code}");
+        assert!(
+            code.contains("_ => panic!(\"assertion failed\"),"),
+            "{code}"
+        );
+        assert!(code.contains("        b"), "{code}");
+    }
+
+    #[test]
+    fn irrefutable_assert_is_plain_let() {
+        let code = compile(
+            "pub fn get(pair: #(Int, Int)) -> Int {\n  let assert #(a, b) = pair\n  b\n}\n",
+        );
+        assert!(code.contains("let (a, b) = pair;"), "{code}");
+        assert!(!code.contains("panic!"), "{code}");
+    }
+
+    #[test]
+    fn generic_function_declares_type_parameters() {
+        let code = compile("pub fn identity(x) {\n  x\n}\n");
+        assert_eq!(code, "pub fn identity<T>(x: T) -> T {\n    x\n}\n\n");
+    }
+
+    #[test]
+    fn list_cons_appends_tail() {
+        let code = compile("pub fn cons(x: Int, xs: List(Int)) -> List(Int) {\n  [x, ..xs]\n}\n");
+        assert!(code.contains("let mut __cons = vec![x];"), "{code}");
+        assert!(code.contains("__cons.extend(xs);"), "{code}");
     }
 }

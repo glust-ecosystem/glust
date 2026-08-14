@@ -57,3 +57,21 @@ pub fn classify(n) {
     _ -> "positive"
   }
 }
+
+pub fn get_second(pair) -> Int {
+  let assert #(first, second) = pair
+  second
+}
+
+pub fn assert_positive(n: Int) -> Int {
+  assert n > 0
+  n * 2
+}
+
+pub fn cons(x: Int, xs: List(Int)) -> List(Int) {
+  [x, ..xs]
+}
+
+pub fn prepend_one(x: Int, ys: List(Int)) -> List(Int) {
+  [1, x, ..ys]
+}
