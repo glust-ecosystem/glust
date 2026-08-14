@@ -1,0 +1,18 @@
+[package]
+name = "glust-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glust"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+camino = "1.1"
+clap.workspace = true
+glust-codegen = { path = "../glust-codegen" }
+glust-parser = { path = "../glust-parser" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "glust-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+camino = "1.1"
+gleam-core.workspace = true

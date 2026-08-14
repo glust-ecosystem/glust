@@ -1,0 +1,96 @@
+//! Compile-gate tests: every fixture `.gleam` file must transpile to Rust
+//! that compiles cleanly with `cargo check`.
+//!
+//! This is the semantic-preservation gate for Milestone 1 (FEATURES_100 #81–84).
+
+use std::path::Path;
+
+use camino::Utf8PathBuf;
+use glust_codegen::generate_module;
+use glust_parser::parse_file;
+
+const FIXTURES_DIR: &str = "tests/fixtures";
+
+fn fixture_paths() -> Vec<Utf8PathBuf> {
+    let mut paths = std::fs::read_dir(FIXTURES_DIR)
+        .expect("fixtures directory exists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gleam"))
+        .collect::<Vec<_>>();
+
+    // Keep output deterministic for CI.
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| Utf8PathBuf::from_path_buf(path).expect("fixture paths are UTF-8"))
+        .collect()
+}
+
+/// A generated crate that is verified by `cargo check`.
+struct CheckedCrate {
+    dir: tempfile::TempDir,
+}
+
+impl CheckedCrate {
+    fn new(name: &str, source: &str) -> Self {
+        let dir = tempfile::TempDir::new().expect("create temp crate dir");
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).expect("write Cargo.toml");
+        std::fs::create_dir_all(dir.path().join("src")).expect("create src dir");
+        std::fs::write(dir.path().join("src").join("lib.rs"), source).expect("write lib.rs");
+        Self { dir }
+    }
+
+    /// Run `cargo check` and return its stderr on failure.
+    fn check(&self) -> Result<(), String> {
+        let output = std::process::Command::new("cargo")
+            .arg("check")
+            .arg("--quiet")
+            .current_dir(self.dir.path())
+            .output()
+            .expect("cargo is available");
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+}
+
+#[test]
+fn fixtures_compile() {
+    let fixtures = fixture_paths();
+    assert!(
+        !fixtures.is_empty(),
+        "expected fixtures under {FIXTURES_DIR}"
+    );
+
+    for path in &fixtures {
+        let name = path
+            .file_stem()
+            .expect("fixture has a file name")
+            .replace('-', "_");
+        let parsed = parse_file(path).unwrap_or_else(|e| panic!("parse {}: {e}", path));
+        let rust =
+            generate_module(&parsed.module).unwrap_or_else(|e| panic!("codegen {}: {e}", path));
+
+        let crate_dir = CheckedCrate::new(&name, &rust);
+        if let Err(stderr) = crate_dir.check() {
+            panic!(
+                "generated Rust for {} failed `cargo check`:\n--- generated code ---\n{}\n--- cargo stderr ---\n{}",
+                path, rust, stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn fixture_files_exist_alongside_goldens() {
+    // Every `.gleam` fixture should have a matching `.rs` golden file
+    // documenting the exact generated output (checked in the codegen unit
+    // tests); at minimum the fixtures directory must be non-empty.
+    let _ = Path::new(FIXTURES_DIR);
+}

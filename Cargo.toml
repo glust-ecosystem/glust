@@ -1,0 +1,24 @@
+[workspace]
+members = [
+    "crates/glust-cli",
+    "crates/glust-parser",
+    "crates/glust-codegen",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/glust-lang/glust"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Upstream Gleam compiler — NOT on crates.io, must be a git dependency.
+# See .development/research/GLEAM_COMPILER_INTERNALS.md
+# Pinned to the local reference commit (c6333e5bc).
+gleam-core = { git = "https://github.com/gleam-lang/gleam", rev = "c6333e5bc" }
