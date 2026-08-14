@@ -24,6 +24,24 @@ pub fn generate_module(module: &UntypedModule) -> Result<String> {
     let mut out = Emitter::new();
     let mut first = true;
 
+    // `import util` → `use crate::util;` so `util::double` resolves.
+    for targeted in &module.definitions {
+        let Definition::Import(import) = &targeted.definition else {
+            continue;
+        };
+        let used = import.used_name().unwrap_or_default();
+        let rust_module = import.module.replace("/", "_");
+        if used.is_empty() {
+            continue;
+        }
+        if used != rust_module {
+            out.push_line(format!("use crate::{rust_module} as {used};"));
+        } else {
+            out.push_line(format!("use crate::{rust_module};"));
+        }
+        first = false;
+    }
+
     for targeted in &module.definitions {
         let Definition::CustomType(ty) = &targeted.definition else {
             continue;
@@ -455,6 +473,18 @@ fn pipeline_to_rust(
             UntypedExpr::Var { name, .. } => {
                 let name = var_to_rust(name, ctx);
                 format!("{name}({acc})")
+            }
+            // `x |> util.double` — a module function used as a pipe step.
+            UntypedExpr::FieldAccess {
+                container, label, ..
+            } => {
+                let module_qualified = matches!(
+                    container.as_ref(),
+                    UntypedExpr::Var { name, .. } if ctx.modules.contains(name.as_str())
+                );
+                let container = expr_to_rust_ctx(container, false, ctx)?;
+                let sep = if module_qualified { "::" } else { "." };
+                format!("{container}{sep}{label}({acc})")
             }
             // `x |> echo` prints the value and passes it through.
             UntypedExpr::Echo {
