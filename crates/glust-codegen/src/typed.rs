@@ -31,20 +31,47 @@ pub fn generate_typed_module(module: &TypedModule) -> Result<String> {
 ///
 /// Returns `(rust module name, source)` pairs.
 pub fn generate_typed_package(modules: &[(String, TypedModule)]) -> Result<Vec<(String, String)>> {
+    generate_typed_package_with(modules, &HashMap::new())
+}
+
+/// Like [`generate_typed_package`], but also resolving imported types and
+/// record fields against pre-built interfaces such as the stdlib.
+pub fn generate_typed_package_with(
+    modules: &[(String, TypedModule)],
+    extra: &HashMap<String, gleam_core::type_::ModuleInterface>,
+) -> Result<Vec<(String, String)>> {
     let mut interfaces = HashMap::new();
     for (name, module) in modules {
         interfaces.insert(name.clone(), module.type_info.clone());
     }
+    interfaces.extend(
+        extra
+            .iter()
+            .map(|(name, interface)| (name.clone(), interface.clone())),
+    );
 
     modules
         .iter()
         .map(|(name, module)| {
             let rust = generate_typed_module_inner(module, &interfaces)?;
-            Ok((name.replace('/', "_"), rust))
+            Ok((rust_module_name(name), rust))
         })
         .collect()
 }
 
+/// The Rust module name for a Gleam module path.
+///
+/// `my/mod` becomes `my_mod`; a module named `lib` is renamed because `lib.rs`
+/// is the crate root in the generated project.
+fn rust_module_name(module: &str) -> String {
+    if module == "lib" {
+        "crate_lib".to_string()
+    } else {
+        module.replace("/", "_")
+    }
+}
+
+/// Transpile a single Gleam module to Rust against the package's interfaces.
 fn generate_typed_module_inner(
     module: &TypedModule,
     interfaces: &HashMap<String, gleam_core::type_::ModuleInterface>,
@@ -59,13 +86,14 @@ fn generate_typed_module_inner(
     let mut out = Emitter::new();
 
     // Imported modules are emitted as sibling `mod` items in `main.rs`, so a
-    // Gleam `import my/mod as m` becomes `use crate::my_mod as m;`.
+    // Gleam `import my/mod as m` becomes `use crate::my_mod as m;`. Stdlib
+    // modules (`gleam/list`) become `use crate::gleam_list as list;`.
     for import in &module.definitions.imports {
         let module = import.module.as_str();
-        if module == "gleam" || module.starts_with("gleam/") {
+        if module == "gleam" {
             continue;
         }
-        let rust_name = module.replace("/", "_");
+        let rust_name = rust_module_name(module);
         match import.used_name() {
             Some(alias) if alias.as_str() != rust_name => {
                 out.push_line(format!("use crate::{rust_name} as {alias};"));
@@ -105,6 +133,10 @@ fn generate_custom_type(
         Publicity::Public => "pub ",
         Publicity::Private | Publicity::Internal { .. } => "",
     };
+
+    // Gleam values are freely copyable, so generated types derive `Clone` (and
+    // `Debug`, for `io.debug`'s `T: Debug` generic).
+    out.push_line("#[derive(Clone, Debug)]");
 
     let params = typed_params(&ty.typed_parameters);
     let generic = if params.is_empty() {
@@ -648,7 +680,7 @@ fn render_call(
         if let Some(prelude) = prelude_constructor(name) {
             let args = arguments
                 .iter()
-                .map(|arg| expr_to_rust(&arg.value, generics, ctx))
+                .map(|arg| render_arg(arg, generics, ctx))
                 .collect::<Result<Vec<_>>>()?;
             return Ok(format!("{prelude}({})", args.join(", ")));
         }
@@ -667,9 +699,57 @@ fn render_call(
     let fun = expr_to_rust(fun, generics, ctx)?;
     let args = arguments
         .iter()
-        .map(|arg| expr_to_rust(&arg.value, generics, ctx))
+        .map(|arg| render_arg(arg, generics, ctx))
         .collect::<Result<Vec<_>>>()?;
+    // An immediately-invoked closure (`a |> f(_, ...)` desugars to one) needs
+    // parentheses: `(|x| { ... })(_pipe)`.
+    let fun = if fun.starts_with('|') {
+        format!("({fun})")
+    } else {
+        fun
+    };
     Ok(format!("{fun}({})", args.join(", ")))
+}
+
+/// Render a call argument, cloning a variable that would otherwise be moved
+/// out of the current scope. Gleam values are immutable so cloning is always
+/// semantically sound; only non-Copy concrete types are cloned, so generated
+/// functions need no `Clone` bounds on their type parameters.
+fn render_arg(
+    arg: &CallArg<TypedExpr>,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let code = expr_to_rust(&arg.value, generics, ctx)?;
+    if arg_needs_clone(&arg.value) {
+        Ok(format!("{code}.clone()"))
+    } else {
+        Ok(code)
+    }
+}
+
+/// Whether a call argument must be cloned: a variable whose type is a
+/// non-Copy concrete type (`String`, `Vec`, `Result`, `Option`, user types).
+fn arg_needs_clone(expr: &TypedExpr) -> bool {
+    match expr {
+        TypedExpr::Var { constructor, .. } => !type_is_copy(&constructor.type_),
+        _ => false,
+    }
+}
+
+/// Whether a Rust type is `Copy`, following type variable links.
+fn type_is_copy(ty: &Type) -> bool {
+    match ty {
+        Type::Named { module, name, .. } => matches!(
+            (name.as_str(), module.as_str()),
+            ("Int" | "Float" | "Bool" | "Nil", "gleam")
+        ),
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => type_is_copy(type_),
+            TypeVar::Unbound { .. } | TypeVar::Generic { .. } => false,
+        },
+        _ => false,
+    }
 }
 
 /// How a record constructor must be rendered in Rust: its full path and the
@@ -694,7 +774,7 @@ fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<Re
     }
     let interface = ctx.interfaces.get(module.as_str())?;
     let constructors = interface.types_value_constructors.get(name.as_str())?;
-    let rust_module = module.replace("/", "_");
+    let rust_module = rust_module_name(module);
 
     if constructors.variants.len() == 1 {
         let variant = &constructors.variants[0];
@@ -756,7 +836,7 @@ fn record_call_to_rust(
             .filter(|arg| arg.label.is_some())
             .map(|arg| {
                 let label = arg.label.as_ref().expect("filtered above");
-                let code = expr_to_rust(&arg.value, generics, ctx)?;
+                let code = render_arg(arg, generics, ctx)?;
                 Ok(format!("{label}: {code}"))
             })
             .collect::<Result<Vec<_>>>()?
@@ -765,7 +845,7 @@ fn record_call_to_rust(
             .iter()
             .zip(arguments.iter())
             .map(|(label, arg)| {
-                let code = expr_to_rust(&arg.value, generics, ctx)?;
+                let code = render_arg(arg, generics, ctx)?;
                 match label {
                     Some(label) => Ok(format!("{label}: {code}")),
                     None => bail!("unlabelled argument to a record with unlabelled fields"),
@@ -779,7 +859,7 @@ fn record_call_to_rust(
     } else {
         let args = arguments
             .iter()
-            .map(|arg| expr_to_rust(&arg.value, generics, ctx))
+            .map(|arg| render_arg(arg, generics, ctx))
             .collect::<Result<Vec<_>>>()?;
         Ok(format!("{}({})", info.path, args.join(", ")))
     }
@@ -852,6 +932,7 @@ fn case_to_rust(
 
     let mut out = Emitter::new();
     let subject = expr_to_rust(subject, generics, ctx)?;
+    out.push_line("#[allow(unused_variables)]");
     out.push_line(format!("match {subject} {{"));
     {
         let _indent = out.indent();
@@ -1213,14 +1294,14 @@ fn rust_type(
                 ("Nil", "gleam") => "()",
                 ("List", "gleam") => "Vec",
                 ("Result", "gleam") => "Result",
-                ("Option", "gleam") => "Option",
+                ("Option", "gleam") | ("Option", "gleam/option") => "Option",
                 ("BitArray", "gleam") => bail!("bit arrays are not supported yet"),
                 (other, _) if module.as_str() == current_module => other,
                 // Types from other modules are referenced by their original
                 // module path (`my/mod` → `crate::my_mod`), which is how the
                 // `mod` items are named in the generated `main.rs`.
                 (other, _) => {
-                    let rust_module = module.replace("/", "_");
+                    let rust_module = rust_module_name(module);
                     return if arguments.is_empty() {
                         Ok(format!("crate::{rust_module}::{other}"))
                     } else {
@@ -1300,11 +1381,11 @@ fn rust_type_params(
                 ("Nil", "gleam") => "()",
                 ("List", "gleam") => "Vec",
                 ("Result", "gleam") => "Result",
-                ("Option", "gleam") => "Option",
+                ("Option", "gleam") | ("Option", "gleam/option") => "Option",
                 ("BitArray", "gleam") => bail!("bit arrays are not supported yet"),
                 (other, _) if module.as_str() == current_module => other,
                 (other, _) => {
-                    let rust_module = module.replace("/", "_");
+                    let rust_module = rust_module_name(module);
                     return if arguments.is_empty() {
                         Ok(format!("crate::{rust_module}::{other}"))
                     } else {

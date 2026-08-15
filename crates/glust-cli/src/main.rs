@@ -93,12 +93,21 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
     fs::write(build_dir.join("Cargo.toml"), manifest).context("write Cargo.toml")?;
 
     // One Rust module per Gleam module, plus a `lib.rs` declaring them all.
+    // Stdlib modules are copied in as hand-written Rust implementations.
     let mut lib = String::new();
     let transpiled = transpile_package(&sources, &root)?;
     for (module, rust) in &transpiled {
-        lib.push_str(&format!("mod {module};\n"));
+        lib.push_str(&format!("pub mod {module};\n"));
         fs::write(src_dir.join(format!("{module}.rs")), rust)
             .with_context(|| format!("write module {module}"))?;
+    }
+    for (name, code) in glust_stdlib_sources()? {
+        if src_dir.join(format!("{name}.rs")).exists() {
+            continue;
+        }
+        lib.push_str(&format!("pub mod {name};\n"));
+        fs::write(src_dir.join(format!("{name}.rs")), code)
+            .with_context(|| format!("write stdlib module {name}"))?;
     }
     fs::write(src_dir.join("lib.rs"), lib).context("write lib.rs")?;
 
@@ -124,13 +133,23 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
 
 /// Transpile a package to Rust, returning `(rust module name, source)` pairs.
 ///
-/// Milestone 2 prefers the type-checked pipeline (`infer_package` + typed
-/// codegen), which resolves imports across modules. When type analysis fails —
-/// e.g. stdlib imports, which have no Rust bridge yet — fall back to the
-/// untyped Milestone 1 pipeline, one module at a time.
+/// Milestone 2 uses the type-checked pipeline (`infer_package` + typed
+/// codegen), resolving imports across modules and against Glust's hand-written
+/// stdlib. When type analysis fails — e.g. features with no stdlib bridge yet —
+/// fall back to the untyped Milestone 1 pipeline, one module at a time.
 fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Vec<(String, String)>> {
-    match glust_parser::infer_package(sources, root) {
-        Ok(modules) => glust_codegen::generate_typed_package(&modules),
+    // Type-check the stdlib once; its interfaces make `gleam/list` etc.
+    // importable by user code.
+    let extra = glust_parser::infer_stdlib_interfaces()?;
+
+    match glust_parser::infer_package_with(sources, root, &extra) {
+        Ok(modules) => {
+            let extra: std::collections::HashMap<_, _> = extra
+                .into_iter()
+                .map(|(name, interface)| (name.to_string(), interface))
+                .collect();
+            glust_codegen::generate_typed_package_with(&modules, &extra)
+        }
         Err(infer_error) => {
             info!(
                 "type analysis unavailable ({}); using untyped Milestone 1 codegen",
@@ -143,12 +162,39 @@ fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Vec<
                         .with_context(|| format!("parse {}", path.as_str()))?;
                     let rust = glust_codegen::generate_module(&parsed.module)
                         .with_context(|| format!("codegen {}", path.as_str()))?;
-                    let module = module_name(path, root);
+                    let module = rust_module_name(&module_name(path, root));
                     Ok((module, rust))
                 })
                 .collect()
         }
     }
+}
+
+/// The hand-written stdlib Rust sources as `(module name, code)` pairs
+/// (`gleam/list` → `("gleam_list", ...)`).
+fn glust_stdlib_sources() -> Result<Vec<(String, String)>> {
+    let dir = Utf8PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/glust-stdlib/src"
+    ));
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).context("read stdlib Rust directory")? {
+        let entry = entry?;
+        let path = Utf8PathBuf::from_path_buf(entry.path())
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 stdlib path"))?;
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name = name.to_string();
+        if !name.starts_with("gleam_") || !name.ends_with(".rs") {
+            continue;
+        }
+        let code =
+            fs::read_to_string(&path).with_context(|| format!("read stdlib Rust file {path}"))?;
+        out.push((name.trim_end_matches(".rs").to_string(), code));
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Recursively collect `.gleam` files under `root`, skipping hidden/build dirs.
@@ -195,4 +241,14 @@ fn module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
         .strip_suffix(".gleam")
         .unwrap_or(relative);
     relative.replace('/', "_")
+}
+
+/// The Rust module name for a Gleam module path, matching the codegen.
+/// `lib` is renamed because `lib.rs` is the crate root.
+fn rust_module_name(module: &str) -> String {
+    if module == "lib" {
+        "crate_lib".to_string()
+    } else {
+        module.to_string()
+    }
 }

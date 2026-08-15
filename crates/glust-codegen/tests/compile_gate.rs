@@ -6,11 +6,16 @@
 use std::path::Path;
 
 use camino::Utf8PathBuf;
-use glust_codegen::{generate_module, generate_typed_module, generate_typed_package};
-use glust_parser::{infer_package, parse_and_infer, parse_file};
+use glust_codegen::{
+    generate_module, generate_typed_module, generate_typed_package, generate_typed_package_with,
+};
+use glust_parser::{
+    infer_package, infer_package_with, infer_stdlib_interfaces, parse_and_infer, parse_file,
+};
 
 const FIXTURES_DIR: &str = "tests/fixtures";
 const FIXTURES_PKG_DIR: &str = "tests/fixtures_pkg";
+const FIXTURES_STDLIB_DIR: &str = "tests/fixtures_stdlib";
 
 fn fixture_paths() -> Vec<Utf8PathBuf> {
     let mut paths = std::fs::read_dir(FIXTURES_DIR)
@@ -182,4 +187,84 @@ fn typed_multi_module_package_compiles() {
             .join("\n");
         panic!("generated package failed `cargo check`:\n{all}\n--- cargo stderr ---\n{stderr}");
     }
+}
+
+#[test]
+fn typed_stdlib_package_compiles() {
+    // User code that imports `gleam/list`, `gleam/option`, etc. must infer
+    // against Glust's hand-written stdlib interfaces and compile with the
+    // hand-written Rust implementations linked in.
+    let root = Utf8PathBuf::from_path_buf(
+        std::fs::canonicalize(FIXTURES_STDLIB_DIR).expect("fixtures_stdlib exists"),
+    )
+    .expect("fixtures_stdlib path is UTF-8");
+    let sources = std::fs::read_dir(root.join("src"))
+        .expect("read fixtures_stdlib/src")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| Utf8PathBuf::from_path_buf(entry.path()).expect("fixture path is UTF-8"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gleam"))
+        .collect::<Vec<_>>();
+
+    assert!(
+        !sources.is_empty(),
+        "expected at least one module under fixtures_stdlib/src"
+    );
+
+    let extra = infer_stdlib_interfaces().unwrap_or_else(|e| panic!("infer_stdlib: {e}"));
+    let modules = infer_package_with(&sources, &root, &extra)
+        .unwrap_or_else(|e| panic!("infer_package_with stdlib: {e}"));
+    let extra_map: std::collections::HashMap<_, _> = extra
+        .into_iter()
+        .map(|(name, interface)| (name.to_string(), interface))
+        .collect();
+    let generated = generate_typed_package_with(&modules, &extra_map)
+        .unwrap_or_else(|e| panic!("typed codegen with stdlib: {e}"));
+
+    let crate_dir = CheckedCrate::new("fixtures_stdlib", "");
+    let src = crate_dir.dir.path().join("src");
+    let mut lib = String::new();
+    for (name, rust) in &generated {
+        lib.push_str(&format!("pub mod {name};\n"));
+        std::fs::write(src.join(format!("{name}.rs")), rust).expect("write generated module");
+    }
+    for (name, code) in stdlib_rust_sources() {
+        if src.join(format!("{name}.rs")).exists() {
+            continue;
+        }
+        lib.push_str(&format!("pub mod {name};\n"));
+        std::fs::write(src.join(format!("{name}.rs")), code).expect("write stdlib module");
+    }
+    std::fs::write(src.join("lib.rs"), lib).expect("write lib.rs");
+
+    if let Err(stderr) = crate_dir.check() {
+        let all = generated
+            .iter()
+            .map(|(name, code)| format!("--- {name}.rs ---\n{code}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!(
+            "generated stdlib package failed `cargo check`:\n{all}\n--- cargo stderr ---\n{stderr}"
+        );
+    }
+}
+
+/// Hand-written stdlib Rust sources (`gleam_list.rs`, ...).
+fn stdlib_rust_sources() -> Vec<(String, String)> {
+    let dir = Utf8PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../glust-stdlib/src"));
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("read stdlib Rust directory") {
+        let entry = entry.expect("dir entry");
+        let path = Utf8PathBuf::from_path_buf(entry.path()).expect("UTF-8 stdlib path");
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name = name.to_string();
+        if !name.starts_with("gleam_") || !name.ends_with(".rs") {
+            continue;
+        }
+        let code = std::fs::read_to_string(&path).expect("read stdlib Rust file");
+        out.push((name.trim_end_matches(".rs").to_string(), code));
+    }
+    out.sort();
+    out
 }

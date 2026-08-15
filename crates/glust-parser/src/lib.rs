@@ -54,6 +54,10 @@ pub fn gleam_module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
         .to_string()
 }
 
+/// The directory holding Glust's hand-written stdlib declarations
+/// (`crates/glust-stdlib/src`), resolved relative to this crate at build time.
+const GLUST_STDLIB_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../glust-stdlib/src");
+
 /// Parse and type-check an entire package, resolving imports between modules.
 ///
 /// Modules are inferred in dependency order (Kahn's algorithm); each inferred
@@ -62,6 +66,16 @@ pub fn gleam_module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
 pub fn infer_package(
     sources: &[Utf8PathBuf],
     root: &Utf8PathBuf,
+) -> Result<Vec<(String, TypedModule)>> {
+    infer_package_with(sources, root, &im::HashMap::new())
+}
+
+/// Like [`infer_package`], but with pre-built module interfaces (e.g. the
+/// stdlib) made importable alongside the prelude.
+pub fn infer_package_with(
+    sources: &[Utf8PathBuf],
+    root: &Utf8PathBuf,
+    extra: &im::HashMap<EcoString, ModuleInterface>,
 ) -> Result<Vec<(String, TypedModule)>> {
     let ids = UniqueIdGenerator::new();
     let config = PackageConfig {
@@ -72,6 +86,9 @@ pub fn infer_package(
     // `infer_module` requires the prelude (`gleam` module) to be importable.
     let mut importable_modules: im::HashMap<_, ModuleInterface> = im::HashMap::new();
     let _ = importable_modules.insert(PRELUDE_MODULE_NAME.into(), build_prelude(&ids));
+    for (name, interface) in extra {
+        let _ = importable_modules.insert(name.clone(), interface.clone());
+    }
 
     // Parse every module, naming it by its package-relative path.
     let mut remaining = Vec::new();
@@ -122,6 +139,40 @@ pub fn infer_package(
     }
 
     Ok(inferred)
+}
+
+/// Infer the `ModuleInterface`s of Glust's stdlib (`gleam/list`, ...).
+///
+/// The stdlib is declared as real Gleam source under
+/// `crates/glust-stdlib/src/gleam/`; the declarations are only type-checked
+/// (never code-generated) to obtain accurate interfaces for user-code
+/// inference.
+pub fn infer_stdlib() -> Result<Vec<(String, TypedModule)>> {
+    let root = Utf8PathBuf::from(GLUST_STDLIB_SRC);
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(root.join("gleam"))
+        .map_err(|e| anyhow::anyhow!("failed to read stdlib dir: {e}"))?
+    {
+        let entry = entry?;
+        let path = Utf8PathBuf::from_path_buf(entry.path())
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 stdlib path"))?;
+        if path.extension().is_some_and(|ext| ext == "gleam") {
+            sources.push(path);
+        }
+    }
+    sources.sort();
+
+    infer_package(&sources, &root)
+}
+
+/// The stdlib interfaces keyed by module name, ready to pass to
+/// [`infer_package_with`].
+pub fn infer_stdlib_interfaces() -> Result<im::HashMap<EcoString, ModuleInterface>> {
+    let mut interfaces = im::HashMap::new();
+    for (name, module) in infer_stdlib()? {
+        let _ = interfaces.insert(name.clone().into(), module.type_info.clone());
+    }
+    Ok(interfaces)
 }
 
 /// The module paths a module imports (`Definition::Import.module`).
@@ -238,5 +289,35 @@ mod tests {
         let modules = super::infer_package(&sources, &root).unwrap();
         let runner = &modules[1].1;
         println!("=== runner {:#?}", runner);
+    }
+
+    #[test]
+    fn infers_stdlib() {
+        let modules = super::infer_stdlib().unwrap();
+        assert!(!modules.is_empty());
+        for (name, module) in &modules {
+            assert!(
+                name.starts_with("gleam/"),
+                "unexpected stdlib module {name}"
+            );
+            assert!(
+                !module.definitions.functions.is_empty(),
+                "stdlib module {name} has no functions"
+            );
+        }
+    }
+
+    #[test]
+    fn infers_package_against_stdlib() {
+        let root = Utf8PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../glust-codegen/tests/fixtures_stdlib"
+        ));
+        let sources = vec![root.join("src/lib.gleam")];
+        let extra = super::infer_stdlib_interfaces().unwrap();
+        let modules = super::infer_package_with(&sources, &root, &extra).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].0, "lib");
+        assert!(!modules[0].1.definitions.functions.is_empty());
     }
 }

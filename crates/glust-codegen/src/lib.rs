@@ -8,7 +8,7 @@
 
 mod typed;
 
-pub use typed::{generate_typed_module, generate_typed_package};
+pub use typed::{generate_typed_module, generate_typed_package, generate_typed_package_with};
 
 use std::collections::{HashMap, HashSet};
 

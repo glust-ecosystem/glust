@@ -3,6 +3,7 @@ members = [
     "crates/glust-cli",
     "crates/glust-parser",
     "crates/glust-codegen",
+    "crates/glust-stdlib",
 ]
 resolver = "2"
 
