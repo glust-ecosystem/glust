@@ -63,7 +63,7 @@ pub fn generate_typed_package_with(
 ///
 /// `my/mod` becomes `my_mod`; a module named `lib` is renamed because `lib.rs`
 /// is the crate root in the generated project.
-fn rust_module_name(module: &str) -> String {
+pub fn rust_module_name(module: &str) -> String {
     if module == "lib" {
         "crate_lib".to_string()
     } else {
@@ -107,7 +107,7 @@ fn generate_typed_module_inner(
     }
 
     for ty in &module.definitions.custom_types {
-        generate_custom_type(&mut out, ty, &ctx.current_module)?;
+        generate_custom_type(&mut out, ty, &ctx.current_module, &ctx)?;
         out.newline();
     }
 
@@ -128,6 +128,7 @@ fn generate_custom_type(
     out: &mut Emitter,
     ty: &gleam_core::ast::TypedCustomType,
     current_module: &str,
+    ctx: &Context,
 ) -> Result<()> {
     let publicity = match ty.publicity {
         Publicity::Public => "pub ",
@@ -155,7 +156,7 @@ fn generate_custom_type(
             {
                 let _indent = out.indent();
                 for arg in &constructor.arguments {
-                    let (label, ty) = labelled_arg_type(arg, &params, current_module)?;
+                    let (label, ty) = labelled_arg_type(arg, &params, current_module, ctx)?;
                     out.push_line(format!("{publicity}{label}: {ty},"));
                 }
             }
@@ -189,7 +190,7 @@ fn generate_custom_type(
             let fields = constructor
                 .arguments
                 .iter()
-                .map(|arg| rust_type_params(&arg.type_, &params, current_module))
+                .map(|arg| rust_type_params(&arg.type_, &params, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
             out.push_line(format!("{}({}),", constructor.name, fields.join(", ")));
         }
@@ -260,7 +261,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
                 .get_variable_name()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "_".to_string());
-            let ty = rust_type(&arg.type_, &mut generics, true, &ctx.current_module)?;
+            let ty = rust_type(&arg.type_, &mut generics, true, &ctx.current_module, ctx)?;
             Ok(format!("{name}: {ty}"))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -270,6 +271,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         &mut generics,
         false,
         &ctx.current_module,
+        ctx,
     )?;
 
     out.push_line(format!(
@@ -505,7 +507,7 @@ fn expr_to_rust(
                         .get_variable_name()
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "_".to_string());
-                    let ty = rust_type(&arg.type_, generics, false, &ctx.current_module)?;
+                    let ty = rust_type(&arg.type_, generics, false, &ctx.current_module, ctx)?;
                     Ok(format!("{name}: {ty}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1236,13 +1238,14 @@ fn labelled_arg_type(
     arg: &gleam_core::ast::RecordConstructorArg<Arc<Type>>,
     generics: &HashMap<u64, String>,
     current_module: &str,
+    ctx: &Context,
 ) -> Result<(String, String)> {
     let label = arg
         .label
         .as_ref()
         .map(|(_, name)| name.to_string())
         .ok_or_else(|| anyhow::anyhow!("unlabelled struct field is not supported"))?;
-    let ty = rust_type_params(&arg.type_, generics, current_module)?;
+    let ty = rust_type_params(&arg.type_, generics, current_module, ctx)?;
     Ok((label, ty))
 }
 
@@ -1278,6 +1281,7 @@ fn rust_type(
     generics: &mut HashMap<u64, String>,
     as_param: bool,
     current_module: &str,
+    ctx: &Context,
 ) -> Result<String> {
     match ty {
         Type::Named {
@@ -1286,6 +1290,11 @@ fn rust_type(
             arguments,
             ..
         } => {
+            // Resolve type aliases recursively
+            if let Some(alias) = ctx.resolve_type_alias(name, module) {
+                return rust_type(&alias.type_, generics, as_param, current_module, ctx);
+            }
+
             let base = match (name.as_str(), module.as_str()) {
                 ("Int", "gleam") => "i64",
                 ("Float", "gleam") => "f64",
@@ -1307,7 +1316,7 @@ fn rust_type(
                     } else {
                         let args = arguments
                             .iter()
-                            .map(|a| rust_type(a, generics, false, current_module))
+                            .map(|a| rust_type(a, generics, false, current_module, ctx))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(format!(
                             "crate::{rust_module}::{other}<{}>",
@@ -1321,7 +1330,7 @@ fn rust_type(
             } else {
                 let args = arguments
                     .iter()
-                    .map(|a| rust_type(a, generics, false, current_module))
+                    .map(|a| rust_type(a, generics, false, current_module, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{base}<{}>", args.join(", ")))
             }
@@ -1331,9 +1340,9 @@ fn rust_type(
         } => {
             let args = arguments
                 .iter()
-                .map(|a| rust_type(a, generics, false, current_module))
+                .map(|a| rust_type(a, generics, false, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            let ret = rust_type(return_, generics, false, current_module)?;
+            let ret = rust_type(return_, generics, false, current_module, ctx)?;
             let head = if as_param { "impl Fn" } else { "fn" };
             Ok(format!("{head}({}) -> {ret}", args.join(", ")))
         }
@@ -1347,12 +1356,12 @@ fn rust_type(
                     Ok(generics[id].clone())
                 }
             }
-            TypeVar::Link { type_ } => rust_type(type_, generics, as_param, current_module),
+            TypeVar::Link { type_ } => rust_type(type_, generics, as_param, current_module, ctx),
         },
         Type::Tuple { elements, .. } => {
             let items = elements
                 .iter()
-                .map(|a| rust_type(a, generics, false, current_module))
+                .map(|a| rust_type(a, generics, false, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }
@@ -1365,6 +1374,7 @@ fn rust_type_params(
     ty: &Type,
     generics: &HashMap<u64, String>,
     current_module: &str,
+    ctx: &Context,
 ) -> Result<String> {
     match ty {
         Type::Named {
@@ -1373,6 +1383,11 @@ fn rust_type_params(
             arguments,
             ..
         } => {
+            // Resolve type aliases recursively
+            if let Some(alias) = ctx.resolve_type_alias(name, module) {
+                return rust_type_params(&alias.type_, generics, current_module, ctx);
+            }
+
             let base = match (name.as_str(), module.as_str()) {
                 ("Int", "gleam") => "i64",
                 ("Float", "gleam") => "f64",
@@ -1391,7 +1406,7 @@ fn rust_type_params(
                     } else {
                         let args = arguments
                             .iter()
-                            .map(|a| rust_type_params(a, generics, current_module))
+                            .map(|a| rust_type_params(a, generics, current_module, ctx))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(format!(
                             "crate::{rust_module}::{other}<{}>",
@@ -1405,7 +1420,7 @@ fn rust_type_params(
             } else {
                 let args = arguments
                     .iter()
-                    .map(|a| rust_type_params(a, generics, current_module))
+                    .map(|a| rust_type_params(a, generics, current_module, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{base}<{}>", args.join(", ")))
             }
@@ -1415,9 +1430,9 @@ fn rust_type_params(
         } => {
             let args = arguments
                 .iter()
-                .map(|a| rust_type_params(a, generics, current_module))
+                .map(|a| rust_type_params(a, generics, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            let ret = rust_type_params(return_, generics, current_module)?;
+            let ret = rust_type_params(return_, generics, current_module, ctx)?;
             Ok(format!("fn({}) -> {ret}", args.join(", ")))
         }
         Type::Var { type_ } => match &*type_.borrow() {
@@ -1425,12 +1440,12 @@ fn rust_type_params(
                 Some(letter) => Ok(letter.clone()),
                 None => bail!("generic type variable {id} is not in scope for this definition"),
             },
-            TypeVar::Link { type_ } => rust_type_params(type_, generics, current_module),
+            TypeVar::Link { type_ } => rust_type_params(type_, generics, current_module, ctx),
         },
         Type::Tuple { elements, .. } => {
             let items = elements
                 .iter()
-                .map(|a| rust_type_params(a, generics, current_module))
+                .map(|a| rust_type_params(a, generics, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }

@@ -6,10 +6,6 @@
 //! for a well-annotated subset of Gleam. The typed path (`typed` module,
 //! type-driven codegen) lands in Milestone 2.
 
-mod typed;
-
-pub use typed::{generate_typed_module, generate_typed_package, generate_typed_package_with};
-
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Result};
@@ -17,92 +13,7 @@ use gleam_core::ast::{
     Assignment, BinOp, Clause, Definition, MultiPattern, Pattern, Publicity, Statement, TypeAst,
     TypeAstConstructor, TypeAstConstructorName, UntypedExpr, UntypedModule, UntypedStatement,
 };
-
-/// Generate Rust source for an entire Gleam module.
-///
-/// Custom types are emitted as Rust enums (or structs for single-constructor
-/// types), then functions. Definitions must be fully type-annotated;
-/// unannotated parameters and returns are rejected with a clear error.
-pub fn generate_module(module: &UntypedModule) -> Result<String> {
-    let ctx = Context::from_module(module);
-    let mut out = Emitter::new();
-    let mut first = true;
-
-    // `import util` → `use crate::util;` so `util::double` resolves.
-    for targeted in &module.definitions {
-        let Definition::Import(import) = &targeted.definition else {
-            continue;
-        };
-        let used = import.used_name().unwrap_or_default();
-        let rust_module = import.module.replace("/", "_");
-        if used.is_empty() {
-            continue;
-        }
-        if used != rust_module {
-            out.push_line(format!("use crate::{rust_module} as {used};"));
-        } else {
-            out.push_line(format!("use crate::{rust_module};"));
-        }
-        first = false;
-    }
-
-    for targeted in &module.definitions {
-        let Definition::CustomType(ty) = &targeted.definition else {
-            continue;
-        };
-        if !first {
-            out.newline();
-        }
-        first = false;
-        generate_custom_type(&mut out, ty)?;
-    }
-
-    for targeted in &module.definitions {
-        let Definition::ModuleConstant(constant) = &targeted.definition else {
-            continue;
-        };
-        let Some(annotation) = &constant.annotation else {
-            bail!(
-                "module constant `{}` is missing a type annotation \
-                 (Milestone 1 requires annotated constants)",
-                constant.name
-            );
-        };
-        // Rust `const` values cannot own a heap `String`; Gleam strings are
-        // immutable, so a `String` constant becomes a `&'static str`.
-        let ty = if is_string_type(annotation) {
-            "&'static str".to_string()
-        } else {
-            type_to_rust(annotation, &HashMap::new())?
-        };
-        let value = constant_to_rust(&constant.value, &ctx)?;
-        let publicity = match constant.publicity {
-            Publicity::Public => "pub ",
-            Publicity::Private | Publicity::Internal { .. } => "",
-        };
-        if !first {
-            out.newline();
-        }
-        first = false;
-        out.push_line(format!(
-            "{publicity}const {}: {ty} = {value};",
-            constant.name
-        ));
-    }
-
-    for targeted in &module.definitions {
-        let Definition::Function(f) = &targeted.definition else {
-            continue;
-        };
-        if !first {
-            out.newline();
-        }
-        first = false;
-        generate_function(&mut out, f, &ctx)?;
-    }
-
-    Ok(out.finish())
-}
+use gleam_core::type_::TypeAliasConstructor;
 
 /// Per-module information needed to render qualified names correctly.
 ///
@@ -224,6 +135,112 @@ impl Context {
             self.constructors.insert(constructor.name.to_string(), ref_);
         }
     }
+
+    /// Resolve a type alias to its underlying type by looking through the
+    /// module interfaces. Returns `None` if not a type alias.
+    pub fn resolve_type_alias(&self, name: &str, module: &str) -> Option<&TypeAliasConstructor> {
+        if module == "gleam" {
+            return None;
+        }
+        let rust_module = if module == self.current_module {
+            module.to_string()
+        } else {
+            crate::typed::rust_module_name(module)
+        };
+        self.interfaces
+            .get(&rust_module)
+            .and_then(|iface| iface.type_aliases.get(name))
+    }
+}
+
+mod typed;
+
+pub use typed::{generate_typed_module, generate_typed_package, generate_typed_package_with};
+
+/// Generate Rust source for an entire Gleam module.
+///
+/// Custom types are emitted as Rust enums (or structs for single-constructor
+/// types), then functions. Definitions must be fully type-annotated;
+/// unannotated parameters and returns are rejected with a clear error.
+pub fn generate_module(module: &UntypedModule) -> Result<String> {
+    let ctx = Context::from_module(module);
+    let mut out = Emitter::new();
+    let mut first = true;
+
+    // `import util` → `use crate::util;` so `util::double` resolves.
+    for targeted in &module.definitions {
+        let Definition::Import(import) = &targeted.definition else {
+            continue;
+        };
+        let used = import.used_name().unwrap_or_default();
+        let rust_module = import.module.replace("/", "_");
+        if used.is_empty() {
+            continue;
+        }
+        if used != rust_module {
+            out.push_line(format!("use crate::{rust_module} as {used};"));
+        } else {
+            out.push_line(format!("use crate::{rust_module};"));
+        }
+        first = false;
+    }
+
+    for targeted in &module.definitions {
+        let Definition::CustomType(ty) = &targeted.definition else {
+            continue;
+        };
+        if !first {
+            out.newline();
+        }
+        first = false;
+        generate_custom_type(&mut out, ty)?;
+    }
+
+    for targeted in &module.definitions {
+        let Definition::ModuleConstant(constant) = &targeted.definition else {
+            continue;
+        };
+        let Some(annotation) = &constant.annotation else {
+            bail!(
+                "module constant `{}` is missing a type annotation \
+                 (Milestone 1 requires annotated constants)",
+                constant.name
+            );
+        };
+        // Rust `const` values cannot own a heap `String`; Gleam strings are
+        // immutable, so a `String` constant becomes a `&'static str`.
+        let ty = if is_string_type(annotation) {
+            "&'static str".to_string()
+        } else {
+            type_to_rust(annotation, &HashMap::new())?
+        };
+        let value = constant_to_rust(&constant.value, &ctx)?;
+        let publicity = match constant.publicity {
+            Publicity::Public => "pub ",
+            Publicity::Private | Publicity::Internal { .. } => "",
+        };
+        if !first {
+            out.newline();
+        }
+        first = false;
+        out.push_line(format!(
+            "{publicity}const {}: {ty} = {value};",
+            constant.name
+        ));
+    }
+
+    for targeted in &module.definitions {
+        let Definition::Function(f) = &targeted.definition else {
+            continue;
+        };
+        if !first {
+            out.newline();
+        }
+        first = false;
+        generate_function(&mut out, f, &ctx)?;
+    }
+
+    Ok(out.finish())
 }
 
 fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>) -> Result<()> {
