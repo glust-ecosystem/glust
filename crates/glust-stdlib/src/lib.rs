@@ -26,3 +26,4 @@ pub mod gleam_io;
 pub mod gleam_list;
 pub mod gleam_option;
 pub mod gleam_result;
+pub mod gleam_string;
