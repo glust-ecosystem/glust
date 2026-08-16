@@ -558,10 +558,11 @@ fn expr_to_rust(
         TypedExpr::Case {
             subjects, clauses, ..
         } => {
-            if subjects.len() != 1 {
-                bail!("multi-subject `case` is not supported yet");
+            if subjects.len() == 1 {
+                case_to_rust(&subjects[0], clauses, generics, ctx)
+            } else {
+                case_multi_to_rust(subjects, clauses, generics, ctx)
             }
-            case_to_rust(&subjects[0], clauses, generics, ctx)
         }
         TypedExpr::RecordAccess { label, record, .. } => {
             Ok(format!("{}.{label}", expr_to_rust(record, generics, ctx)?))
@@ -996,6 +997,55 @@ fn try_bool_case(
     out.push_line_indented(otherwise);
     out.push_line("}");
     Ok(Some(out.finish_inline()))
+}
+
+/// Handle multi-subject `case` by matching on a tuple of subjects.
+fn case_multi_to_rust(
+    subjects: &[TypedExpr],
+    clauses: &[gleam_core::ast::Clause<TypedExpr, Arc<Type>>],
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let mut out = Emitter::new();
+
+    // Build the tuple subject expression
+    let subject_exprs = subjects
+        .iter()
+        .map(|s| expr_to_rust(s, generics, ctx))
+        .collect::<Result<Vec<_>>>()?;
+    let subject = if subject_exprs.len() == 1 {
+        subject_exprs[0].clone()
+    } else {
+        format!("({})", subject_exprs.join(", "))
+    };
+
+    out.push_line("#[allow(unused_variables)]");
+    out.push_line(format!("match {subject} {{"));
+    {
+        let _indent = out.indent();
+        for clause in clauses {
+            // Each clause's pattern is a MultiPattern (one pattern per subject)
+            // We need to render it as a tuple pattern
+            let pattern = if clause.pattern.len() == 1 {
+                pattern_to_rust(&clause.pattern[0], ctx)?
+            } else {
+                let items = clause
+                    .pattern
+                    .iter()
+                    .map(|p| pattern_to_rust(p, ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                format!("({})", items.join(", "))
+            };
+            let guard = match &clause.guard {
+                Some(guard) => format!(" if {}", guard_to_rust(guard, ctx)?),
+                None => String::new(),
+            };
+            let then = expr_to_rust(&clause.then, generics, ctx)?;
+            out.push_line(format!("{pattern}{guard} => {then},"));
+        }
+    }
+    out.push_line("}");
+    Ok(out.finish_inline())
 }
 
 enum BoolPattern {
