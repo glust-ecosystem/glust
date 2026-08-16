@@ -1,0 +1,15 @@
+[package]
+name = "glust-wasi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+rand.workspace = true
