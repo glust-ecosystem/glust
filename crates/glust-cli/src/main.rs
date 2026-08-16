@@ -252,3 +252,78 @@ fn rust_module_name(module: &str) -> String {
         module.to_string()
     }
 }
+
+/// Configuration module for glust.toml
+mod config {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+
+    /// Root configuration for glust.toml
+    #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+    pub struct GlustConfig {
+        pub package: Option<PackageConfig>,
+        pub ffi: Option<FfiConfig>,
+        pub target: Option<TargetConfig>,
+    }
+
+    #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+    pub struct PackageConfig {
+        pub name: String,
+        pub version: String,
+        pub description: Option<String>,
+        pub authors: Option<Vec<String>>,
+        pub license: Option<String>,
+        pub repository: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+    pub struct TargetConfig {
+        pub default: Option<String>,
+        pub supported: Option<Vec<String>>,
+    }
+
+    /// FFI configuration section
+    #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+    pub struct FfiConfig {
+        /// Erlang module to Rust crate mappings
+        pub mappings: HashMap<String, MappingConfig>,
+
+        /// LLM configuration for auto-mapping
+        pub llm: Option<LlmConfig>,
+
+        /// Fallback crate for unmapped bindings
+        pub fallback_crate: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize, Serialize)]
+    pub struct MappingConfig {
+        pub crate_name: String,
+        pub version: Option<String>,
+        pub module: Option<String>,
+        pub features: Option<Vec<String>>,
+    }
+
+    #[derive(Debug, Clone, Deserialize, Serialize)]
+    pub struct LlmConfig {
+        pub provider: String, // "anthropic", "openai", "ollama"
+        pub model: String,
+        pub max_retries: Option<u32>,
+        pub timeout_seconds: Option<u64>,
+    }
+
+    impl GlustConfig {
+        /// Load configuration from glust.toml in the given directory
+        pub fn load(project_dir: &Utf8PathBuf) -> Result<Self> {
+            let config_path = project_dir.join("glust.toml");
+            if !config_path.exists() {
+                return Ok(Self::default());
+            }
+
+            let content = std::fs::read_to_string(&config_path)
+                .with_context(|| format!("failed to read {}", config_path))?;
+
+            toml::from_str(&content).with_context(|| format!("failed to parse {}", config_path))
+        }
+    }
+}

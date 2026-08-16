@@ -252,6 +252,234 @@ pub fn parse_and_infer(path: &Utf8PathBuf) -> Result<TypedModule> {
     infer_module(&ids, &config, &importable_modules, module, &src)
 }
 
+/// FFI Detection and Resolution
+pub mod ffi {
+
+    use gleam_core::ast::{TypedFunction, TypedModule};
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+
+    /// Represents an external function binding found in the AST.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ExternalBinding {
+        pub module: String,
+        pub function: String,
+        pub gleam_name: String,
+        pub gleam_signature: String,
+        pub erlang_module: String,
+        pub erlang_function: String,
+        pub category: BindingCategory,
+        pub port_annotation: Option<PortAnnotation>,
+    }
+
+    /// Category of an external binding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BindingCategory {
+        /// Part of gleam_stdlib (pre-built in glust-stdlib)
+        GleamStdlib,
+        /// Has @glust.port annotation
+        GlustPort,
+        /// Community-verified mapping in glust-ports
+        HexMapping,
+        /// Unknown Erlang module, needs LLM assistance
+        ErlangUnknown,
+    }
+
+    /// @glust.port annotation parameters.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PortAnnotation {
+        pub crate_name: String,
+        pub crate_version: Option<String>,
+        pub module: Option<String>,
+        pub function: Option<String>,
+        pub requires: Vec<String>,
+        pub unsafe_code: bool,
+        pub validator: Option<String>,
+    }
+
+    /// FFI Resolution Plan for a package.
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct ResolutionPlan {
+        pub package: String,
+        pub total_bindings: usize,
+        pub categorized: CategoryCounts,
+        pub bindings: Vec<ExternalBinding>,
+    }
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub struct CategoryCounts {
+        pub gleam_stdlib: usize,
+        pub glust_port: usize,
+        pub hex_mapping: usize,
+        pub erlang_unknown: usize,
+    }
+
+    /// Detect all @external bindings in a typed module.
+    pub fn detect_external_bindings(module: &TypedModule) -> Vec<ExternalBinding> {
+        let mut bindings = Vec::new();
+
+        for func in &module.definitions.functions {
+            if let Some(erlang_ext) = &func.external_erlang {
+                let (erlang_module, erlang_function, _) = erlang_ext;
+                let category = categorize_binding(erlang_module, func);
+                let port_annotation = extract_port_annotation(func);
+
+                bindings.push(ExternalBinding {
+                    module: module.name.to_string(),
+                    function: func
+                        .name
+                        .as_ref()
+                        .map(|(_, n)| n.to_string())
+                        .unwrap_or_default(),
+                    gleam_name: func
+                        .name
+                        .as_ref()
+                        .map(|(_, n)| n.to_string())
+                        .unwrap_or_default(),
+                    gleam_signature: format_function_signature(func),
+                    erlang_module: erlang_module.to_string(),
+                    erlang_function: erlang_function.to_string(),
+                    category,
+                    port_annotation,
+                });
+            }
+        }
+
+        bindings
+    }
+
+    fn categorize_binding(erlang_module: &str, func: &TypedFunction) -> BindingCategory {
+        // Check for @glust.port annotation first
+        if has_port_annotation(func) {
+            return BindingCategory::GlustPort;
+        }
+
+        // Check if it's a known gleam_stdlib function
+        if is_gleam_stdlib_function(erlang_module) {
+            return BindingCategory::GleamStdlib;
+        }
+
+        // Check if it's in the community registry (simplified check)
+        if is_hex_mapping(erlang_module) {
+            return BindingCategory::HexMapping;
+        }
+
+        BindingCategory::ErlangUnknown
+    }
+
+    fn is_gleam_stdlib_function(erlang_module: &str) -> bool {
+        matches!(
+            erlang_module,
+            "list"
+                | "option"
+                | "result"
+                | "string"
+                | "int"
+                | "float"
+                | "bool"
+                | "io"
+                | "bit_array"
+                | "order"
+                | "map"
+                | "set"
+                | "dict"
+                | "queue"
+        )
+    }
+
+    fn is_hex_mapping(erlang_module: &str) -> bool {
+        // Placeholder: in reality, check against glust-ports registry
+        matches!(
+            erlang_module,
+            "crypto" | "httpc" | "ssl" | "xmerl" | "ejson" | "jsx"
+        )
+    }
+
+    fn has_port_annotation(func: &TypedFunction) -> bool {
+        // In the AST, external_javascript is used for @glust.port
+        // This is a simplified check - in reality, we'd parse the attribute
+        func.external_javascript.is_some()
+    }
+
+    fn extract_port_annotation(_func: &TypedFunction) -> Option<PortAnnotation> {
+        // Placeholder: parse @glust.port from attributes
+        None
+    }
+
+    fn format_function_signature(func: &TypedFunction) -> String {
+        let args = func
+            .arguments
+            .iter()
+            .map(|a| {
+                let label = a.names.get_label().map_or("_", |v| v);
+                format!("{}: {:?}", label, a.type_)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("fn({}) -> {:?}", args, func.return_type)
+    }
+
+    /// Generate a full FFI resolution plan for a package.
+    pub fn generate_resolution_plan(
+        modules: &[(String, TypedModule)],
+        package_name: &str,
+    ) -> ResolutionPlan {
+        let mut all_bindings = Vec::new();
+        for (_, module) in modules {
+            all_bindings.extend(detect_external_bindings(module));
+        }
+
+        let mut counts = CategoryCounts::default();
+        for binding in &all_bindings {
+            match binding.category {
+                BindingCategory::GleamStdlib => counts.gleam_stdlib += 1,
+                BindingCategory::GlustPort => counts.glust_port += 1,
+                BindingCategory::HexMapping => counts.hex_mapping += 1,
+                BindingCategory::ErlangUnknown => counts.erlang_unknown += 1,
+            }
+        }
+
+        ResolutionPlan {
+            package: package_name.to_string(),
+            total_bindings: all_bindings.len(),
+            categorized: counts,
+            bindings: all_bindings,
+        }
+    }
+
+    /// Represents a function signature for FFI purposes.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct FunctionSignature {
+        pub name: String,
+        pub args: Vec<(String, String)>, // (name, type)
+        pub return_type: String,
+    }
+
+    /// FFI configuration from glust.toml
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct FfiConfig {
+        pub mappings: HashMap<String, MappingConfig>,
+        pub llm: Option<LlmConfig>,
+        pub fallback_crate: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct MappingConfig {
+        pub crate_name: String,
+        pub version: Option<String>,
+        pub module: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct LlmConfig {
+        pub provider: String,
+        pub model: String,
+        pub max_retries: u32,
+        pub timeout_seconds: u64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
