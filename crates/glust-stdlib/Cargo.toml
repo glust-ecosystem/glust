@@ -7,3 +7,7 @@ repository.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"

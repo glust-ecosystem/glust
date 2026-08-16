@@ -19,6 +19,7 @@
 
 #![allow(clippy::result_unit_err)]
 
+pub mod gleam_bit_array;
 pub mod gleam_bool;
 pub mod gleam_float;
 pub mod gleam_int;

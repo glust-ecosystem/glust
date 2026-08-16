@@ -39,10 +39,15 @@ struct CheckedCrate {
 }
 
 impl CheckedCrate {
-    fn new(name: &str, source: &str) -> Self {
+    fn new(name: &str, source: &str, deps: Option<&str>) -> Self {
         let dir = tempfile::TempDir::new().expect("create temp crate dir");
-        let manifest =
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        let manifest = if let Some(deps) = deps {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{deps}\n"
+            )
+        } else {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        };
         std::fs::write(dir.path().join("Cargo.toml"), manifest).expect("write Cargo.toml");
         std::fs::create_dir_all(dir.path().join("src")).expect("create src dir");
         std::fs::write(dir.path().join("src").join("lib.rs"), source).expect("write lib.rs");
@@ -90,7 +95,7 @@ fn fixtures_compile() {
         let rust =
             generate_module(&parsed.module).unwrap_or_else(|e| panic!("codegen {}: {e}", path));
 
-        let crate_dir = CheckedCrate::new(&name, &rust);
+        let crate_dir = CheckedCrate::new(&name, &rust, None);
         if let Err(stderr) = crate_dir.check() {
             panic!(
                 "generated Rust for {} failed `cargo check`:\n--- generated code ---\n{}\n--- cargo stderr ---\n{}",
@@ -135,7 +140,7 @@ fn typed_fixtures_compile() {
         let rust = generate_typed_module(&module)
             .unwrap_or_else(|e| panic!("typed codegen {}: {e}", path));
 
-        let crate_dir = CheckedCrate::new(&name, &rust);
+        let crate_dir = CheckedCrate::new(&name, &rust, None);
         if let Err(stderr) = crate_dir.check() {
             panic!(
                 "generated Rust for {} failed `cargo check`:\n--- generated code ---\n{}\n--- cargo stderr ---\n{}",
@@ -170,7 +175,7 @@ fn typed_multi_module_package_compiles() {
     let generated =
         generate_typed_package(&modules).unwrap_or_else(|e| panic!("typed codegen: {e}"));
 
-    let crate_dir = CheckedCrate::new("fixtures_pkg", "");
+    let crate_dir = CheckedCrate::new("fixtures_pkg", "", None);
     let src = crate_dir.dir.path().join("src");
     let mut lib = String::new();
     for (name, rust) in &generated {
@@ -220,7 +225,11 @@ fn typed_stdlib_package_compiles() {
     let generated = generate_typed_package_with(&modules, &extra_map)
         .unwrap_or_else(|e| panic!("typed codegen with stdlib: {e}"));
 
-    let crate_dir = CheckedCrate::new("fixtures_stdlib", "");
+    let crate_dir = CheckedCrate::new(
+        "fixtures_stdlib",
+        "",
+        Some("[dependencies]\nbase64 = \"0.22\"\nhex = \"0.4\"\n"),
+    );
     let src = crate_dir.dir.path().join("src");
     let mut lib = String::new();
     for (name, rust) in &generated {

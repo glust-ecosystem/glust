@@ -663,7 +663,13 @@ fn expr_to_rust(
         TypedExpr::NegateInt { value, .. } => {
             Ok(format!("-({})", expr_to_rust(value, generics, ctx)?))
         }
-        TypedExpr::BitArray { .. } => bail!("bit arrays are not supported yet"),
+        TypedExpr::BitArray { segments, .. } => {
+            let items = segments
+                .iter()
+                .map(|seg| expr_to_rust(&seg.value, generics, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("vec![{}]", items.join(", ")))
+        }
         TypedExpr::Invalid { .. } => {
             bail!("invalid expression should never reach code generation")
         }
@@ -1042,6 +1048,13 @@ fn pattern_to_rust(pattern: &Pattern<Arc<Type>>, ctx: &Context) -> Result<String
             };
             Ok(format!("[{}]{rest}", items.join(", ")))
         }
+        Pattern::BitArray { segments, .. } => {
+            let items = segments
+                .iter()
+                .map(|seg| pattern_to_rust(&seg.value, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("vec![{}]", items.join(", ")))
+        }
         Pattern::Constructor {
             name,
             arguments,
@@ -1184,7 +1197,13 @@ fn constant_to_rust(constant: &Constant<Arc<Type>>, ctx: &Context) -> Result<Str
             };
             Ok(format!("vec![{}]{rest}", items.join(", ")))
         }
-        Constant::BitArray { .. } => bail!("bit array constants are not supported yet"),
+        Constant::BitArray { segments, .. } => {
+            let items = segments
+                .iter()
+                .map(|seg| constant_to_rust(&seg.value, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("vec![{}]", items.join(", ")))
+        }
         Constant::RecordUpdate { .. } => bail!("record update constants are not supported yet"),
         Constant::BinaryOperator { .. } => bail!("binary operator constants are not supported yet"),
         Constant::Todo { message, .. } => match message {
@@ -1304,7 +1323,7 @@ fn rust_type(
                 ("List", "gleam") => "Vec",
                 ("Result", "gleam") => "Result",
                 ("Option", "gleam") | ("Option", "gleam/option") => "Option",
-                ("BitArray", "gleam") => bail!("bit arrays are not supported yet"),
+                ("BitArray", "gleam") => "Vec<u8>",
                 (other, _) if module.as_str() == current_module => other,
                 // Types from other modules are referenced by their original
                 // module path (`my/mod` → `crate::my_mod`), which is how the
@@ -1397,7 +1416,7 @@ fn rust_type_params(
                 ("List", "gleam") => "Vec",
                 ("Result", "gleam") => "Result",
                 ("Option", "gleam") | ("Option", "gleam/option") => "Option",
-                ("BitArray", "gleam") => bail!("bit arrays are not supported yet"),
+                ("BitArray", "gleam") => "Vec<u8>",
                 (other, _) if module.as_str() == current_module => other,
                 (other, _) => {
                     let rust_module = rust_module_name(module);
