@@ -1555,6 +1555,7 @@ dependencies = [
  "gleam-core",
  "glust-codegen",
  "glust-parser",
+ "glust-wasi",
  "serde",
  "wasm-encoder 0.2.0",
 ]
