@@ -249,6 +249,10 @@ fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>)
         Publicity::Private | Publicity::Internal { .. } => "",
     };
 
+    // For opaque types, the type is public but constructors/fields are not exported.
+    let is_opaque = ty.opaque;
+    let field_publicity = if is_opaque { "" } else { publicity };
+
     let params = type_params(&ty.parameters);
     let generic = if params.is_empty() {
         String::new()
@@ -269,10 +273,10 @@ fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>)
                     let field = type_to_rust(&arg.ast, &params)?;
                     match &arg.label {
                         Some((_, name)) => {
-                            out.push_line(format!("pub {name}: {field},"));
+                            out.push_line(format!("{field_publicity}{name}: {field},"));
                         }
                         None => {
-                            out.push_line(format!("pub {field},"));
+                            out.push_line(format!("{field_publicity}{field},"));
                         }
                     }
                 }
@@ -303,7 +307,7 @@ fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>)
                         let Some((_, name)) = &arg.label else {
                             unreachable!("checked above");
                         };
-                        out.push_line(format!("{name}: {field},"));
+                        out.push_line(format!("{field_publicity}{name}: {field},"));
                     }
                 }
                 out.push_line("},");

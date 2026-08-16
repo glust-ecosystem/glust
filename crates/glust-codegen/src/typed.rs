@@ -135,6 +135,11 @@ fn generate_custom_type(
         Publicity::Private | Publicity::Internal { .. } => "",
     };
 
+    // For opaque types, the type is public but constructors are not exported.
+    // In Rust, we model this by making the type public but keeping fields/variants private.
+    let is_opaque = ty.opaque;
+    let field_publicity = if is_opaque { "" } else { publicity };
+
     // Gleam values are freely copyable, so generated types derive `Clone` (and
     // `Debug`, for `io.debug`'s `T: Debug` generic).
     out.push_line("#[derive(Clone, Debug)]");
@@ -157,7 +162,7 @@ fn generate_custom_type(
                 let _indent = out.indent();
                 for arg in &constructor.arguments {
                     let (label, ty) = labelled_arg_type(arg, &params, current_module, ctx)?;
-                    out.push_line(format!("{publicity}{label}: {ty},"));
+                    out.push_line(format!("{field_publicity}{label}: {ty},"));
                 }
             }
             out.push_line("}");
