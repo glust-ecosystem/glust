@@ -9,7 +9,7 @@
 ## Installation
 
 ```bash
-git clone https://github.com/glust-lang/glust
+git clone https://github.com/glust-ecosystem/glust
 cd glust
 cargo install --path crates/glust-cli
 ```

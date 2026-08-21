@@ -6,8 +6,8 @@ language = "en"
 multilingual = false
 src = "src"
 [output.html]
-git-repository-url = "https://github.com/glust-lang/glust"
-edit-url-template = "https://github.com/glust-lang/glust/edit/main/docs/src/{path}"
+git-repository-url = "https://github.com/glust-ecosystem/glust"
+edit-url-template = "https://github.com/glust-ecosystem/glust/edit/main/docs/src/{path}"
 curly-brace-direction = "ltr"
 [output.html.fold]
 enable = true
