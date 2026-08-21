@@ -203,3 +203,22 @@ GLUST_TOTP_PASSPHRASE=hunter2 apps/totp/totp code alice@example.com
 - **The seam is declarative**: `@external(erlang, "ports_x", "f")` is the
   entire contract — no glue code to maintain, no IDL, no code generation step
   beyond the transpile you were doing anyway.
+
+## License
+
+Glust is dual-licensed under either the [Apache License, Version 2.0](LICENSE-APACHE)
+or the [MIT license](LICENSE-MIT), at your option — the same convention used by
+the Rust toolchain and most of its ecosystem.
+
+Two consequences worth making explicit:
+
+- **Upstream**: Glust reuses [`gleam-core`](https://github.com/gleam-lang/gleam)
+  (Apache-2.0) for parsing and type analysis; that dependency keeps its own
+  license and remains untouched.
+- **Downstream**: the standard-library bridge files that get copied into your
+  generated crates are permissively licensed, so the Rust code Glust generates
+  from *your* Gleam source is yours alone — license it however you like.
+
+MIT OR Apache-2.0 - Copyright (c) 2026 Antonio Ognio
+
+Made with ❤️ from 🇵🇪. El Perú es clave 🔑.
