@@ -6,3 +6,4 @@ benchmarks/build/
 benchmarks/output/
 benchmarks/rust_output/
 benchmarks/manifest.toml
+*.swp
