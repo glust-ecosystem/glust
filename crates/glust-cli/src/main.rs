@@ -33,6 +33,25 @@ enum Commands {
         #[arg(long)]
         release: bool,
     },
+    /// FFI helpers
+    Ffi {
+        #[command(subcommand)]
+        command: FfiCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum FfiCommands {
+    /// Resolve unresolved `@external(erlang, ...)` bindings by generating Rust
+    /// port modules with the LLM configured under `[ffi.llm]` (BYOK)
+    Resolve {
+        /// Path to the project directory (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Show what would be generated without writing any files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -57,6 +76,12 @@ fn main() -> Result<()> {
             let root = path.unwrap_or_else(|| PathBuf::from("."));
             build_package(&root, release)
         }
+        Commands::Ffi { command } => match command {
+            FfiCommands::Resolve { path, dry_run } => {
+                let root = path.unwrap_or_else(|| PathBuf::from("."));
+                ffi_resolve(&root, dry_run)
+            }
+        },
     }
 }
 
@@ -228,6 +253,138 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
 /// dependencies.
 type Transpiled = (Vec<(String, String)>, Option<Vec<(String, TypedModule)>>);
 
+/// Resolve unresolved `@external(erlang, ...)` bindings with the configured
+/// LLM: generate one Rust port module per external module, verify it compiles
+/// against the exact signatures codegen will call, and record the routing in
+/// `glust.toml`. Never touches `.gleam` sources.
+fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
+    use glust_llm::{BindingRequest, GenAiResponder, LlmOptions, Responder, Skill};
+    use std::collections::HashMap;
+
+    let root = Utf8PathBuf::from_path_buf(root.to_path_buf())
+        .map_err(|_| anyhow::anyhow!("project path is not valid UTF-8"))?;
+    if !root.is_dir() {
+        bail!("project path is not a directory: {root}");
+    }
+
+    let config = config::GlustConfig::load(&root)?;
+    let Some(llm_config) = config.ffi.as_ref().and_then(|ffi| ffi.llm.clone()) else {
+        bail!(
+            "no `[ffi.llm]` section in {}/glust.toml; add e.g.\n\
+             \x20 [ffi.llm]\n\
+             \x20 provider = \"minimax\"\n\
+             \x20 model = \"MiniMax-M3\"\n\
+             and export the API key (MINIMAX_API_KEY)",
+            root.as_str()
+        );
+    };
+
+    let sources = find_gleam_files(&root)?;
+    if sources.is_empty() {
+        bail!("no `.gleam` files found under {root}");
+    }
+    let extra = glust_parser::infer_stdlib_interfaces()?;
+    let modules = glust_parser::infer_package_with(&sources, &root, &extra)
+        .context("type analysis failed; `glust ffi resolve` requires the typed pipeline")?;
+
+    // Bindings already covered by `[ffi.mappings]` — routed to a port module
+    // or bound directly to a crate — are left alone.
+    let mapped: std::collections::HashSet<String> = config
+        .ffi
+        .as_ref()
+        .map(|ffi| ffi.mappings.keys().cloned().collect())
+        .unwrap_or_default();
+
+    // Group unresolved bindings by external module across all Gleam modules.
+    let mut groups: HashMap<String, Vec<glust_codegen::FfiSignature>> = HashMap::new();
+    for (_, module) in &modules {
+        for sig in glust_codegen::external_ffi_signatures(module)? {
+            let target = &sig.external_module;
+            let is_std = target == "std" || target.starts_with("std::");
+            let is_local_port = target.starts_with("ports_");
+            if is_std || is_local_port || mapped.contains(target) {
+                continue;
+            }
+            groups.entry(target.clone()).or_default().push(sig);
+        }
+    }
+    if groups.is_empty() {
+        info!("all `@external` bindings are already resolved; nothing to do");
+        return Ok(());
+    }
+
+    // Project skills: inline fragments plus files relative to the project root.
+    let mut skills: Vec<Skill> = llm_config
+        .skills
+        .iter()
+        .flatten()
+        .map(|(name, content)| Skill {
+            name: name.clone(),
+            content: content.clone(),
+        })
+        .collect();
+    for file in llm_config.skill_files.iter().flatten() {
+        let path = root.join(file);
+        let content =
+            fs::read_to_string(&path).with_context(|| format!("read skill file {path}"))?;
+        skills.push(Skill {
+            name: file.clone(),
+            content,
+        });
+    }
+
+    let options = LlmOptions {
+        provider: llm_config.provider.clone(),
+        model: llm_config.model.clone(),
+        base_url: llm_config.base_url.clone(),
+        api_key_env: llm_config.api_key_env.clone(),
+        timeout_seconds: llm_config.timeout_seconds,
+    };
+    let responder = GenAiResponder::new(&options)?;
+    let max_repair = llm_config
+        .max_retries
+        .unwrap_or(glust_llm::DEFAULT_MAX_REPAIR_ATTEMPTS);
+
+    for (external_module, signatures) in &groups {
+        let request = BindingRequest {
+            external_module: external_module.clone(),
+            signatures: signatures.clone(),
+        };
+        info!(
+            "resolving `{external_module}` ({} function(s))...",
+            signatures.len()
+        );
+        let resolution =
+            glust_llm::resolve_group(&responder as &dyn Responder, &request, &skills, max_repair)
+                .with_context(|| format!("resolve external module `{external_module}`"))?;
+        let crates = resolution
+            .spec
+            .crates
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!(
+            "resolved `{}` -> port module `{}` (crates: {})",
+            external_module, resolution.port_module, crates
+        );
+        if dry_run {
+            println!("{}", resolution.code);
+            continue;
+        }
+        let port_path = glust_llm::write_port_file(root.as_std_path(), &resolution)?;
+        glust_llm::update_glust_toml(root.as_std_path(), &resolution)?;
+        info!("wrote {}", port_path.display());
+    }
+
+    if dry_run {
+        info!("dry run complete; no files were written");
+    } else {
+        info!("done; run `glust build` to compile the package");
+    }
+    Ok(())
+}
+
 /// Transpile a package to Rust, returning `(rust module name, source)` pairs.
 ///
 /// Milestone 2 uses the type-checked pipeline (`infer_package` + typed
@@ -387,6 +544,7 @@ mod config {
     #[derive(Debug, Clone, Deserialize, Serialize, Default)]
     pub struct FfiConfig {
         /// Erlang module to Rust crate mappings
+        #[serde(default)]
         pub mappings: HashMap<String, MappingConfig>,
 
         /// LLM configuration for auto-mapping
@@ -406,10 +564,17 @@ mod config {
 
     #[derive(Debug, Clone, Deserialize, Serialize)]
     pub struct LlmConfig {
-        pub provider: String, // "anthropic", "openai", "ollama"
+        pub provider: String, // "minimax", "openai", "anthropic", ...
         pub model: String,
+        pub base_url: Option<String>,
+        pub api_key_env: Option<String>,
         pub max_retries: Option<u32>,
         pub timeout_seconds: Option<u64>,
+        /// Markdown/text files (relative to the project root) appended to the
+        /// system prompt as project skills.
+        pub skill_files: Option<Vec<String>>,
+        /// Inline prompt fragments: name -> content.
+        pub skills: Option<HashMap<String, String>>,
     }
 
     impl GlustConfig {

@@ -36,6 +36,13 @@ pub(crate) struct Context {
     /// bindings are Rust references and must be dereferenced (Copy types) or
     /// cloned (everything else) on use.
     pub(crate) borrowed_bindings: std::cell::RefCell<HashSet<String>>,
+    /// Routing for `@external(erlang, MODULE, FN)` bindings whose `MODULE`
+    /// names neither `std` nor a `ports_*` port. Maps the Gleam-side module
+    /// string to the crate-local port module that implements it
+    /// (`"crypto"` → `"ports_crypto"`), so the emitted wrapper calls
+    /// `crate::ports_crypto::FN`. Populated from `[ffi.mappings]` entries
+    /// that carry a `module` (port) target.
+    pub(crate) external_routing: HashMap<String, String>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -61,6 +68,7 @@ impl Context {
             current_module: String::new(),
             interfaces: HashMap::new(),
             borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
+            external_routing: HashMap::new(),
         };
 
         for targeted in &module.definitions {
@@ -95,6 +103,7 @@ impl Context {
             current_module: module_name.to_string(),
             interfaces: interfaces.clone(),
             borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
+            external_routing: HashMap::new(),
         };
 
         for import in imports {
@@ -162,7 +171,10 @@ impl Context {
 
 mod typed;
 
-pub use typed::{generate_typed_module, generate_typed_package, generate_typed_package_with};
+pub use typed::{
+    external_ffi_signatures, generate_typed_module, generate_typed_package,
+    generate_typed_package_with, generate_typed_package_with_routing, FfiSignature,
+};
 
 /// Generate Rust source for an entire Gleam module.
 ///

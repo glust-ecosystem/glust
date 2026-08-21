@@ -23,7 +23,7 @@ use crate::{binop_symbol, escape_string, var_to_rust, ConstructorRef, Context, E
 /// Standalone entry point used by tests and single-module builds; the
 /// `interfaces` map is empty so cross-module record resolution is unavailable.
 pub fn generate_typed_module(module: &TypedModule) -> Result<String> {
-    generate_typed_module_inner(module, &HashMap::new())
+    generate_typed_module_inner(module, &HashMap::new(), &HashMap::new())
 }
 
 /// Generate Rust for every module of a package, resolving imported types and
@@ -40,6 +40,18 @@ pub fn generate_typed_package_with(
     modules: &[(String, TypedModule)],
     extra: &HashMap<String, gleam_core::type_::ModuleInterface>,
 ) -> Result<Vec<(String, String)>> {
+    generate_typed_package_with_routing(modules, extra, &HashMap::new())
+}
+
+/// Like [`generate_typed_package_with`], but also routing `@external`
+/// bindings through port modules: an entry `"crypto" -> "ports_crypto"`
+/// makes the wrapper for `@external(erlang, "crypto", f)` call
+/// `crate::ports_crypto::f` instead of `crypto::f`.
+pub fn generate_typed_package_with_routing(
+    modules: &[(String, TypedModule)],
+    extra: &HashMap<String, gleam_core::type_::ModuleInterface>,
+    external_routing: &HashMap<String, String>,
+) -> Result<Vec<(String, String)>> {
     let mut interfaces = HashMap::new();
     for (name, module) in modules {
         interfaces.insert(name.clone(), module.type_info.clone());
@@ -53,7 +65,7 @@ pub fn generate_typed_package_with(
     modules
         .iter()
         .map(|(name, module)| {
-            let rust = generate_typed_module_inner(module, &interfaces)?;
+            let rust = generate_typed_module_inner(module, &interfaces, external_routing)?;
             Ok((rust_module_name(name), rust))
         })
         .collect()
@@ -76,13 +88,15 @@ pub fn rust_module_name(module: &str) -> String {
 fn generate_typed_module_inner(
     module: &TypedModule,
     interfaces: &HashMap<String, gleam_core::type_::ModuleInterface>,
+    external_routing: &HashMap<String, String>,
 ) -> Result<String> {
-    let ctx = Context::from_typed(
+    let mut ctx = Context::from_typed(
         module.name.as_str(),
         &module.definitions.imports,
         &module.definitions.custom_types,
         interfaces,
     );
+    ctx.external_routing = external_routing.clone();
 
     let mut out = Emitter::new();
 
@@ -300,10 +314,12 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
                 .map(|(n, _)| n.clone())
                 .collect::<Vec<_>>()
                 .join(", ");
-            // Local port modules (`ports_*`) live at the crate root and are
-            // referenced as `crate::ports_*`; `std::*` and external crates are
-            // referenced from the crate root without a prefix.
-            let target = if module == "std" || module.starts_with("std::") {
+            // `[ffi.mappings]` entries with a `module` (port) target route the
+            // binding through a crate-local port module; otherwise the module
+            // string is the Rust path itself (`std::*`, `ports_*`, or a crate).
+            let target = if let Some(port) = ctx.external_routing.get(&module) {
+                format!("crate::{port}::{external_function}")
+            } else if module == "std" || module.starts_with("std::") {
                 format!("{module}::{external_function}")
             } else if module.starts_with("ports_") {
                 format!("crate::{module}::{external_function}")
@@ -1793,6 +1809,91 @@ fn rust_type_params(
             Ok(format!("({})", items.join(", ")))
         }
     }
+}
+
+/// The Rust-visible contract of one `@external(erlang, MODULE, FN)` function:
+/// its Gleam name, where it points, and its argument/return types rendered
+/// with the same mapping the transpiler uses for regular code.
+#[derive(Debug, Clone)]
+pub struct FfiSignature {
+    /// The Gleam function name as declared in the module.
+    pub gleam_name: String,
+    /// The `MODULE` part of the `@external` attribute.
+    pub external_module: String,
+    /// The `FN` part of the `@external` attribute.
+    pub external_function: String,
+    /// `(argument name, Rust type)` pairs, in declaration order.
+    pub args: Vec<(String, String)>,
+    /// The Rust return type.
+    pub return_type: String,
+}
+
+impl FfiSignature {
+    /// The signature as a Rust-ish string, for prompts and error messages.
+    pub fn to_display_string(&self) -> String {
+        let args = self
+            .args
+            .iter()
+            .map(|(name, ty)| format!("{name}: {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("fn {}({}) -> {}", self.gleam_name, args, self.return_type)
+    }
+}
+
+/// Extract every `@external(erlang, ...)` binding of a module with its
+/// signature rendered in Rust types. Used by the LLM port generator so the
+/// generated wrappers line up exactly with what codegen will call.
+pub fn external_ffi_signatures(module: &TypedModule) -> Result<Vec<FfiSignature>> {
+    let ctx = Context::from_typed(
+        module.name.as_str(),
+        &module.definitions.imports,
+        &module.definitions.custom_types,
+        &HashMap::new(),
+    );
+
+    let mut signatures = Vec::new();
+    for function in &module.definitions.functions {
+        let Some((external_module, external_function, _)) = &function.external_erlang else {
+            continue;
+        };
+        let mut generics = HashMap::new();
+        let mut args = Vec::new();
+        for argument in &function.arguments {
+            let name = argument
+                .names
+                .get_label()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "_".to_string());
+            let ty = rust_type(
+                &argument.type_,
+                &mut generics,
+                true,
+                module.name.as_str(),
+                &ctx,
+            )?;
+            args.push((name, ty));
+        }
+        let return_type = rust_type(
+            &function.return_type,
+            &mut generics,
+            false,
+            module.name.as_str(),
+            &ctx,
+        )?;
+        signatures.push(FfiSignature {
+            gleam_name: function
+                .name
+                .as_ref()
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_default(),
+            external_module: external_module.to_string(),
+            external_function: external_function.to_string(),
+            args,
+            return_type,
+        });
+    }
+    Ok(signatures)
 }
 
 #[cfg(test)]

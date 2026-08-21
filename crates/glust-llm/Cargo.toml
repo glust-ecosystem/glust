@@ -1,0 +1,18 @@
+[package]
+name = "glust-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LLM-assisted FFI port generation for Glust (BYOK, via genai)"
+
+[dependencies]
+anyhow.workspace = true
+genai.workspace = true
+glust-codegen = { path = "../glust-codegen", version = "0.1.0" }
+tokio.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+toml = "0.9"
+tracing.workspace = true

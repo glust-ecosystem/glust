@@ -52,6 +52,7 @@
   - [@glust.port Annotation](ffi/glust-port.md)
   - [glust.toml Config](ffi/glust-toml.md)
   - [Resolution Plan](ffi/resolution-plan.md)
+  - [LLM Port Generation](ffi/llm-porting.md)
 - **CLI Reference**
   - [glust parse](cli/parse.md)
   - [glust build](cli/build.md)

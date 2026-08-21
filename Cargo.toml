@@ -6,6 +6,7 @@ members = [
     "crates/glust-stdlib",
     "crates/glust-codegen-wasm",
     "crates/glust-wasi",
+    "crates/glust-llm",
 ]
 resolver = "2"
 
@@ -24,6 +25,10 @@ toml = "0.8"
 rand = "0.8"
 wasmtime = "25"
 wasmtime-wasi = "25"
+genai = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+serde_json = "1"
+tempfile = "3"
 
 # Upstream Gleam compiler — NOT on crates.io, must be a git dependency.
 # See .development/research/GLEAM_COMPILER_INTERNALS.md

@@ -13,6 +13,7 @@ anyhow.workspace = true
 camino = "1.1"
 clap.workspace = true
 glust-codegen = { path = "../glust-codegen" }
+glust-llm = { path = "../glust-llm" }
 glust-parser = { path = "../glust-parser" }
 serde = { version = "1.0", features = ["derive"] }
 toml.workspace = true

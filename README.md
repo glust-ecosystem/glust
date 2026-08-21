@@ -1,5 +1,7 @@
 # Glust
 
+**Glust is a blast! Compile your Gleam code into native binaries and kick some ass!**
+
 > **Glust** — a Rust-native transpiler that compiles pure Gleam to idiomatic
 > Rust, reusing the upstream Gleam compiler (`gleam-core`) for parsing and type
 > analysis.
