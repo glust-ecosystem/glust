@@ -257,6 +257,79 @@ fn typed_stdlib_package_compiles() {
     }
 }
 
+#[test]
+fn ffi_fixture_compiles() {
+    // FFI: `@external(erlang, MODULE, FN)` functions have no Gleam body; the
+    // codegen emits a wrapper calling `MODULE::FN`. The modules are hand-written
+    // Rust "ports" (`ports_*`) shipped in the fixture's `ports/` directory and
+    // linked into the generated crate as sibling modules.
+    let root = Utf8PathBuf::from_path_buf(
+        std::fs::canonicalize("tests/fixtures_ffi").expect("fixtures_ffi exists"),
+    )
+    .expect("fixtures_ffi path is UTF-8");
+    let sources = std::fs::read_dir(root.join("src"))
+        .expect("read fixtures_ffi/src")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| Utf8PathBuf::from_path_buf(entry.path()).expect("fixture path is UTF-8"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gleam"))
+        .collect::<Vec<_>>();
+
+    let extra = infer_stdlib_interfaces().unwrap_or_else(|e| panic!("infer_stdlib: {e}"));
+    let modules = infer_package_with(&sources, &root, &extra)
+        .unwrap_or_else(|e| panic!("infer_package_with stdlib: {e}"));
+    let extra_map: std::collections::HashMap<_, _> = extra
+        .into_iter()
+        .map(|(name, interface)| (name.to_string(), interface))
+        .collect();
+    let generated = generate_typed_package_with(&modules, &extra_map)
+        .unwrap_or_else(|e| panic!("typed codegen with stdlib: {e}"));
+
+    // Every FFI binding must resolve to a `ports_*` module or `std`; no external
+    // crates are expected for this fixture.
+    let deps = glust_parser::ffi::collect_rust_deps(&modules);
+    assert!(deps.is_empty(), "unexpected external crates: {deps:?}");
+
+    let crate_dir = CheckedCrate::new(
+        "fixtures_ffi",
+        "",
+        Some("[dependencies]\nbase64 = \"0.22\"\nhex = \"0.4\"\n"),
+    );
+    let src = crate_dir.dir.path().join("src");
+    let mut lib = String::new();
+    for (name, rust) in &generated {
+        lib.push_str(&format!("pub mod {name};\n"));
+        std::fs::write(src.join(format!("{name}.rs")), rust).expect("write generated module");
+    }
+    for (name, code) in stdlib_rust_sources() {
+        if src.join(format!("{name}.rs")).exists() {
+            continue;
+        }
+        lib.push_str(&format!("pub mod {name};\n"));
+        std::fs::write(src.join(format!("{name}.rs")), code).expect("write stdlib module");
+    }
+    for entry in std::fs::read_dir(root.join("ports")).expect("read ports directory") {
+        let entry = entry.expect("read port entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("ports_") || !name.ends_with(".rs") {
+            continue;
+        }
+        lib.push_str(&format!("pub mod {};\n", name.trim_end_matches(".rs")));
+        std::fs::copy(entry.path(), src.join(&name)).expect("copy port module");
+    }
+    std::fs::write(src.join("lib.rs"), lib).expect("write lib.rs");
+
+    if let Err(stderr) = crate_dir.check() {
+        let all = generated
+            .iter()
+            .map(|(name, code)| format!("--- {name}.rs ---\n{code}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!(
+            "generated FFI fixture failed `cargo check`:\n{all}\n--- cargo stderr ---\n{stderr}"
+        );
+    }
+}
+
 /// Hand-written stdlib Rust sources (`gleam_list.rs`, ...).
 fn stdlib_rust_sources() -> Vec<(String, String)> {
     let dir = Utf8PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../glust-stdlib/src"));

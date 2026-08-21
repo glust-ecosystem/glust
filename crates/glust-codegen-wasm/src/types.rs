@@ -69,19 +69,33 @@ impl WasmValueType {
 
     /// Check if this type is a reference type (pointer).
     pub fn is_ref(&self) -> bool {
-        matches!(self, WasmValueType::StringRef | WasmValueType::ListRef | 
-            WasmValueType::ResultRef | WasmValueType::OptionRef |
-            WasmValueType::BytesRef | WasmValueType::OpaqueRef(_) |
-            WasmValueType::CustomRef(_) | WasmValueType::Func { .. })
+        matches!(
+            self,
+            WasmValueType::StringRef
+                | WasmValueType::ListRef
+                | WasmValueType::ResultRef
+                | WasmValueType::OptionRef
+                | WasmValueType::BytesRef
+                | WasmValueType::OpaqueRef(_)
+                | WasmValueType::CustomRef(_)
+                | WasmValueType::Func { .. }
+        )
     }
 
     /// Get the size in bytes for stack allocation.
     pub fn stack_size(&self) -> u32 {
         match self {
-            WasmValueType::I32 | WasmValueType::I32Bool | WasmValueType::Unit |
-            WasmValueType::StringRef | WasmValueType::ListRef | WasmValueType::ResultRef |
-            WasmValueType::OptionRef | WasmValueType::BytesRef | WasmValueType::OpaqueRef(_) |
-            WasmValueType::CustomRef(_) | WasmValueType::Func { .. } => 4,
+            WasmValueType::I32
+            | WasmValueType::I32Bool
+            | WasmValueType::Unit
+            | WasmValueType::StringRef
+            | WasmValueType::ListRef
+            | WasmValueType::ResultRef
+            | WasmValueType::OptionRef
+            | WasmValueType::BytesRef
+            | WasmValueType::OpaqueRef(_)
+            | WasmValueType::CustomRef(_)
+            | WasmValueType::Func { .. } => 4,
             WasmValueType::I64 | WasmValueType::F64 => 8,
             WasmValueType::F32 => 4,
             WasmValueType::Tuple(types) => types.iter().map(|t| t.stack_size()).sum(),
@@ -94,35 +108,44 @@ impl WasmValueType {
 pub fn gleam_type_to_wasm(ty: &gleam_core::type_::Type) -> WasmValueType {
     use gleam_core::type_::Type::*;
     match ty {
-        Named { name, module, arguments, .. } => {
-            match (name.as_str(), module.as_str()) {
-                ("Int", "gleam") => WasmValueType::I64,
-                ("Float", "gleam") => WasmValueType::F64,
-                ("String", "gleam") => WasmValueType::StringRef,
-                ("Bool", "gleam") => WasmValueType::I32Bool,
-                ("Nil", "gleam") => WasmValueType::Unit,
-                ("List", "gleam") => WasmValueType::ListRef,
-                ("Result", "gleam") => WasmValueType::ResultRef,
-                ("Option", "gleam") | ("Option", "gleam/option") => WasmValueType::OptionRef,
-                ("BitArray", "gleam") => WasmValueType::BytesRef,
-                (name, module) if module == "gleam" => WasmValueType::OpaqueRef(name.to_string()),
-                (name, _) => WasmValueType::CustomRef(name.to_string()),
-            }
-        }
-        Fn { arguments, return_, .. } => {
+        Named {
+            name,
+            module,
+            arguments,
+            ..
+        } => match (name.as_str(), module.as_str()) {
+            ("Int", "gleam") => WasmValueType::I64,
+            ("Float", "gleam") => WasmValueType::F64,
+            ("String", "gleam") => WasmValueType::StringRef,
+            ("Bool", "gleam") => WasmValueType::I32Bool,
+            ("Nil", "gleam") => WasmValueType::Unit,
+            ("List", "gleam") => WasmValueType::ListRef,
+            ("Result", "gleam") => WasmValueType::ResultRef,
+            ("Option", "gleam") | ("Option", "gleam/option") => WasmValueType::OptionRef,
+            ("BitArray", "gleam") => WasmValueType::BytesRef,
+            (name, module) if module == "gleam" => WasmValueType::OpaqueRef(name.to_string()),
+            (name, _) => WasmValueType::CustomRef(name.to_string()),
+        },
+        Fn {
+            arguments, return_, ..
+        } => {
             let params = arguments.iter().map(|a| gleam_type_to_wasm(a)).collect();
             let ret = Box::new(gleam_type_to_wasm(return_));
-            WasmValueType::Func { params, return_: ret }
-        }
-        Var { type_ } => {
-            match &*type_.borrow() {
-                gleam_core::type_::TypeVar::Link { type_ } => gleam_type_to_wasm(type_),
-                gleam_core::type_::TypeVar::Generic { id } => WasmValueType::TypeVar(*id),
-                gleam_core::type_::TypeVar::Unbound { .. } => WasmValueType::I32,
+            WasmValueType::Func {
+                params,
+                return_: ret,
             }
         }
+        Var { type_ } => match &*type_.borrow() {
+            gleam_core::type_::TypeVar::Link { type_ } => gleam_type_to_wasm(type_),
+            gleam_core::type_::TypeVar::Generic { id } => WasmValueType::TypeVar(*id),
+            gleam_core::type_::TypeVar::Unbound { .. } => WasmValueType::I32,
+        },
         Tuple { elements } => WasmValueType::Tuple(
-            elements.iter().map(|e| gleam_type_to_wasm(e.as_ref())).collect()
+            elements
+                .iter()
+                .map(|e| gleam_type_to_wasm(e.as_ref()))
+                .collect(),
         ),
     }
 }
@@ -149,7 +172,7 @@ impl WasmType {
             WasmType::F64 => wasm_encoder::ValType::F64,
             WasmType::FuncRef => wasm_encoder::ValType::FuncRef,
             WasmType::Struct(_) => wasm_encoder::ValType::I32, // pointer
-            WasmType::Array(_) => wasm_encoder::ValType::I32, // pointer
+            WasmType::Array(_) => wasm_encoder::ValType::I32,  // pointer
         }
     }
 }

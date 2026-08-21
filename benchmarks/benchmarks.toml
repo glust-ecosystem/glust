@@ -1,0 +1,9 @@
+[package]
+name = "glust-benchmarks"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# No dependencies - pure Gleam programs
+
+[build-dependencies]

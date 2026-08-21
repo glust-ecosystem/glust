@@ -1,0 +1,17 @@
+[book]
+title = "Glust Documentation"
+description = "Gleam to Rust transpiler via gleam-core"
+authors = ["Glust Team"]
+language = "en"
+multilingual = false
+src = "src"
+[output.html]
+git-repository-url = "https://github.com/glust-lang/glust"
+edit-url-template = "https://github.com/glust-lang/glust/edit/main/docs/src/{path}"
+curly-brace-direction = "ltr"
+[output.html.fold]
+enable = true
+level = 2
+[build]
+build-dir = "../book"
+create-missing = false

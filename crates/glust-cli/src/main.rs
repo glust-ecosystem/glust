@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
+use glust_parser::TypedModule;
 use tracing::info;
 
 #[derive(Parser)]
@@ -87,15 +88,11 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
         .map(|n| n.to_string())
         .unwrap_or_else(|| "glust_package".to_string())
         .replace(['-', ' '], "_");
-    let manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n"
-    );
-    fs::write(build_dir.join("Cargo.toml"), manifest).context("write Cargo.toml")?;
 
     // One Rust module per Gleam module, plus a `lib.rs` declaring them all.
     // Stdlib modules are copied in as hand-written Rust implementations.
     let mut lib = String::new();
-    let transpiled = transpile_package(&sources, &root)?;
+    let (transpiled, typed) = transpile_package(&sources, &root)?;
     for (module, rust) in &transpiled {
         lib.push_str(&format!("pub mod {module};\n"));
         fs::write(src_dir.join(format!("{module}.rs")), rust)
@@ -109,7 +106,102 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
         fs::write(src_dir.join(format!("{name}.rs")), code)
             .with_context(|| format!("write stdlib module {name}"))?;
     }
+
+    // FFI: `@external` functions can point at hand-written Rust port modules
+    // (`ports_*`) and at crates.io dependencies. Ports live in the project's
+    // `ports/` directory and are copied in as sibling modules; external crates
+    // become Cargo dependencies. Every `[ffi.mappings]` entry in glust.toml is
+    // linked (ports reference crates internally), and `@external` bindings that
+    // name a crate directly are added too (version from the mapping).
+    let config = config::GlustConfig::load(&root)?;
+    let mut deps: Vec<(String, String)> = Vec::new();
+    // The hand-written stdlib bridge depends on `base64` and `hex`; those are
+    // always required.
+    for (name, version) in [("base64", "\"0.22\""), ("hex", "\"0.4\"")] {
+        deps.push((name.to_string(), version.to_string()));
+    }
+    if let Some(typed) = &typed {
+        for dep in glust_parser::ffi::collect_rust_deps(typed) {
+            if !deps.iter().any(|(name, _)| name == &dep) {
+                deps.push((dep.clone(), "\"*\"".to_string()));
+            }
+        }
+    }
+    if let Some(ffi) = &config.ffi {
+        for (dep, mapping) in &ffi.mappings {
+            if !deps.iter().any(|(name, _)| name == dep) {
+                let version = mapping
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| mapping.crate_name.clone());
+                let spec = match &mapping.features {
+                    Some(features) if !features.is_empty() => {
+                        let list = features
+                            .iter()
+                            .map(|f| format!("\"{f}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("{{ version = \"{version}\", features = [{list}] }}")
+                    }
+                    _ => format!("\"{version}\""),
+                };
+                deps.push((dep.clone(), spec));
+            }
+        }
+    }
+    deps.sort();
+    let dependencies = if deps.is_empty() {
+        String::new()
+    } else {
+        let lines = deps
+            .iter()
+            .map(|(name, spec)| format!("{name} = {spec}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n[dependencies]\n{lines}\n")
+    };
+    // An empty `[workspace]` table opts the generated package out of any parent
+    // workspace (e.g. when the project lives inside the glust repo itself), so
+    // `cargo` doesn't complain that the package isn't a workspace member.
+    let manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[workspace]\n{dependencies}"
+    );
+    fs::write(build_dir.join("Cargo.toml"), manifest).context("write Cargo.toml")?;
+
+    // Port modules (`ports_*.rs`) are hand-written Rust shipped with the
+    // package; they live in the project's `ports/` directory and are copied in
+    // as sibling modules so `@external` wrappers can call them.
+    let ports_dir = root.join("ports");
+    if ports_dir.is_dir() {
+        for entry in std::fs::read_dir(&ports_dir).context("read ports directory")? {
+            let entry = entry?;
+            let path = Utf8PathBuf::from_path_buf(entry.path())
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 port path"))?;
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            let file_name = file_name.to_string();
+            if !file_name.starts_with("ports_") || !file_name.ends_with(".rs") {
+                continue;
+            }
+            let module = file_name.trim_end_matches(".rs").to_string();
+            lib.push_str(&format!("pub mod {module};\n"));
+            fs::copy(&path, src_dir.join(&file_name))
+                .with_context(|| format!("copy port {path}"))?;
+        }
+    }
     fs::write(src_dir.join("lib.rs"), lib).context("write lib.rs")?;
+
+    // If the package defines a `main` function, emit a thin binary crate root
+    // so the result is a runnable executable (`cargo run`).
+    let main_module = transpiled
+        .iter()
+        .find(|(module, _)| matches!(module.as_str(), "crate_main" | "crate_lib"))
+        .map(|(module, _)| module.clone());
+    if let Some(main_module) = main_module {
+        let entry = format!("fn main() {{\n    {name}::{main_module}::main()\n}}\n");
+        fs::write(src_dir.join("main.rs"), entry).context("write binary entrypoint")?;
+    }
 
     // Build.
     let profile = if release { "release" } else { "debug" };
@@ -131,13 +223,18 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
     Ok(())
 }
 
+/// Transpiled package: `(rust module name, source)` pairs plus the typed
+/// modules (present on the typed path) used to collect `@external` FFI
+/// dependencies.
+type Transpiled = (Vec<(String, String)>, Option<Vec<(String, TypedModule)>>);
+
 /// Transpile a package to Rust, returning `(rust module name, source)` pairs.
 ///
 /// Milestone 2 uses the type-checked pipeline (`infer_package` + typed
 /// codegen), resolving imports across modules and against Glust's hand-written
 /// stdlib. When type analysis fails — e.g. features with no stdlib bridge yet —
 /// fall back to the untyped Milestone 1 pipeline, one module at a time.
-fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Vec<(String, String)>> {
+fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Transpiled> {
     // Type-check the stdlib once; its interfaces make `gleam/list` etc.
     // importable by user code.
     let extra = glust_parser::infer_stdlib_interfaces()?;
@@ -148,14 +245,15 @@ fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Vec<
                 .into_iter()
                 .map(|(name, interface)| (name.to_string(), interface))
                 .collect();
-            glust_codegen::generate_typed_package_with(&modules, &extra)
+            let rust = glust_codegen::generate_typed_package_with(&modules, &extra)?;
+            Ok((rust, Some(modules)))
         }
         Err(infer_error) => {
             info!(
                 "type analysis unavailable ({}); using untyped Milestone 1 codegen",
                 infer_error.to_string().lines().next().unwrap_or_default()
             );
-            sources
+            let rust = sources
                 .iter()
                 .map(|path| {
                     let parsed = glust_parser::parse_file(path)
@@ -165,7 +263,8 @@ fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Vec<
                     let module = rust_module_name(&module_name(path, root));
                     Ok((module, rust))
                 })
-                .collect()
+                .collect::<Result<_>>()?;
+            Ok((rust, None))
         }
     }
 }
@@ -244,12 +343,13 @@ fn module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
 }
 
 /// The Rust module name for a Gleam module path, matching the codegen.
-/// `lib` is renamed because `lib.rs` is the crate root.
+/// `lib` is renamed because `lib.rs` is the crate root and `main` because
+/// `src/main.rs` is the binary crate root.
 fn rust_module_name(module: &str) -> String {
-    if module == "lib" {
-        "crate_lib".to_string()
-    } else {
-        module.to_string()
+    match module {
+        "lib" => "crate_lib".to_string(),
+        "main" => "crate_main".to_string(),
+        _ => module.to_string(),
     }
 }
 

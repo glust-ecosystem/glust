@@ -1,2 +1,8 @@
 .development/
 target/
+.glust/
+apps/*/totp
+benchmarks/build/
+benchmarks/output/
+benchmarks/rust_output/
+benchmarks/manifest.toml

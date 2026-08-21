@@ -8,7 +8,7 @@ use gleam_core::ast::{
     Assignment, AssignmentKind, BinOp, CallArg, ClauseGuard, Constant, MultiPattern, Pattern,
     Publicity, Statement, TypedExpr, TypedFunction, TypedModule, TypedStatement,
 };
-use gleam_core::type_::{Type, TypeVar, TypeAliasConstructor};
+use gleam_core::type_::{Type, TypeAliasConstructor, TypeVar};
 use wasm_encoder::{
     CodeSection, DataSection, Export, ExportSection, Function, FunctionSection, GlobalSection,
     GlobalType, ImportSection, Instruction, MemorySection, MemoryType, Module as WasmModule,
@@ -35,10 +35,7 @@ pub fn generate_wasm_module(module: &TypedModule) -> Result<Vec<u8>> {
     // Memory section (1 page = 64KB, 1 page min, no max)
     let mut memory_section = MemorySection::new();
     memory_section.memory(wasm_encoder::MemoryType {
-        limits: wasm_encoder::Limits {
-            min: 1,
-            max: None,
-        },
+        limits: wasm_encoder::Limits { min: 1, max: None },
     });
     wasm.section(&memory_section);
 
@@ -69,7 +66,7 @@ pub fn generate_wasm_module(module: &TypedModule) -> Result<Vec<u8>> {
 /// Build the type section with all function types.
 fn build_type_section() -> Result<TypeSection> {
     let mut types = wasm_encoder::TypeSection::new();
-    
+
     // Add common function types
     // Unit -> ()
     types.function(vec![], vec![]);
@@ -78,25 +75,13 @@ fn build_type_section() -> Result<TypeSection> {
     // i64 -> ()
     types.function(vec![ValType::I64], vec![]);
     // i32, i32 -> i32 (binary ops)
-    types.function(
-        vec![ValType::I32, ValType::I32],
-        vec![ValType::I32]
-    );
+    types.function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
     // i64, i64 -> i64
-    types.function(
-        vec![ValType::I64, ValType::I64],
-        vec![ValType::I64]
-    );
+    types.function(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
     // f64, f64 -> f64
-    types.function(
-        vec![ValType::F64, ValType::F64],
-        vec![ValType::F64]
-    );
+    types.function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
     // ptr, len -> ptr (for string operations)
-    types.function(
-        vec![ValType::I32, ValType::I32],
-        vec![ValType::I32]
-    );
+    types.function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
 
     Ok(types)
 }
@@ -220,10 +205,7 @@ fn build_export_section(
 }
 
 /// Build code section with function bodies.
-fn build_code_section(
-    ctx: &Context,
-    module_emitter: &mut ModuleEmitter,
-) -> Result<CodeSection> {
+fn build_code_section(ctx: &Context, module_emitter: &mut ModuleEmitter) -> Result<CodeSection> {
     for func in ctx.functions.values() {
         if !func.is_import {
             let mut builder = WasmFunctionBuilder::<'_>::new(vec![]);
@@ -237,7 +219,7 @@ fn build_code_section(
 /// Build data section for string constants.
 fn build_data_section(ctx: &Context) -> Result<DataSection> {
     let mut data = DataSection::new();
-    
+
     // Add string constants
     let strings = ctx.string_constants();
     if !strings.is_empty() {

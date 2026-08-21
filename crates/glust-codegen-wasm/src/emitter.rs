@@ -56,8 +56,8 @@ impl<'a> WasmEmitter<'a> {
         // In practice, we'd need a more complete implementation
         use wasm_encoder::Instruction::*;
         match instr {
-            I32Const(_) | I64Const(_) | F32Const(_) | F64Const(_) |
-            GlobalGet(_) | LocalGet(_) | RefNull(_) | RefFunc(_) => {
+            I32Const(_) | I64Const(_) | F32Const(_) | F64Const(_) | GlobalGet(_) | LocalGet(_)
+            | RefNull(_) | RefFunc(_) => {
                 self.stack_depth += 1;
             }
             Drop => {
@@ -67,57 +67,49 @@ impl<'a> WasmEmitter<'a> {
                 self.stack_depth -= 2; // cond, t, f -> result
             }
             // Binary ops consume 2, produce 1
-            I32Add | I32Sub | I32Mul | I32DivS | I32DivU | I32RemS | I32RemU |
-            I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU | I32Rotl | I32Rotr |
-            I64Add | I64Sub | I64Mul | I64DivS | I64DivU | I64RemS | I64RemU |
-            I64And | I64Or | I64Xor | I64Shl | I64ShrS | I64ShrU | I64Rotl | I64Rotr |
-            F32Add | F32Sub | F32Mul | F32Div | F32Min | F32Max | F32Copysign |
-            F64Add | F64Sub | F64Mul | F64Div | F64Min | F64Max | F64Copysign => {
+            I32Add | I32Sub | I32Mul | I32DivS | I32DivU | I32RemS | I32RemU | I32And | I32Or
+            | I32Xor | I32Shl | I32ShrS | I32ShrU | I32Rotl | I32Rotr | I64Add | I64Sub
+            | I64Mul | I64DivS | I64DivU | I64RemS | I64RemU | I64And | I64Or | I64Xor | I64Shl
+            | I64ShrS | I64ShrU | I64Rotl | I64Rotr | F32Add | F32Sub | F32Mul | F32Div
+            | F32Min | F32Max | F32Copysign | F64Add | F64Sub | F64Mul | F64Div | F64Min
+            | F64Max | F64Copysign => {
                 self.stack_depth -= 1; // 2 in, 1 out
             }
             // Unary ops: 1 in, 1 out (no change)
-            I32Eqz | I32Clz | I32Ctz | I32Popcnt |
-            I64Eqz | I64Clz | I64Ctz | I64Popcnt |
-            F32Abs | F32Neg | F32Ceil | F32Floor | F32Trunc | F32Nearest | F32Sqrt |
-            F64Abs | F64Neg | F64Ceil | F64Floor | F64Trunc | F64Nearest | F64Sqrt |
-            I32Extend8S | I32Extend16S | I64Extend8S | I64Extend16S | I64Extend32S |
-            I32WrapI64 | I64ExtendI32S | I64ExtendI32U |
-            F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U |
-            F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U |
-            F32DemoteF64 | F64PromoteF32 |
-            I32ReinterpretF32 | I64ReinterpretF64 |
-            F32ReinterpretI32 | F64ReinterpretI64 => {
+            I32Eqz | I32Clz | I32Ctz | I32Popcnt | I64Eqz | I64Clz | I64Ctz | I64Popcnt
+            | F32Abs | F32Neg | F32Ceil | F32Floor | F32Trunc | F32Nearest | F32Sqrt | F64Abs
+            | F64Neg | F64Ceil | F64Floor | F64Trunc | F64Nearest | F64Sqrt | I32Extend8S
+            | I32Extend16S | I64Extend8S | I64Extend16S | I64Extend32S | I32WrapI64
+            | I64ExtendI32S | I64ExtendI32U | F32ConvertI32S | F32ConvertI32U | F32ConvertI64S
+            | F32ConvertI64U | F64ConvertI32S | F64ConvertI32U | F64ConvertI64S
+            | F64ConvertI64U | F32DemoteF64 | F64PromoteF32 | I32ReinterpretF32
+            | I64ReinterpretF64 | F32ReinterpretI32 | F64ReinterpretI64 => {
                 // 1 in, 1 out - no change
             }
             // Comparison ops: 2 in, 1 out (i32)
-            I32Eq | I32Neq | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU |
-            I64Eq | I64Neq | I64LtS | I64LtU | I64GtS | I64GtU | I64LeS | I64LeU |
-            F32Eq | F32Neq | F32Lt | F32Gt | F32Le | F32Ge |
-            F64Eq | F64Neq | F64Lt | F64Gt | F64Le | F64Ge => {
+            I32Eq | I32Neq | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I64Eq
+            | I64Neq | I64LtS | I64LtU | I64GtS | I64GtU | I64LeS | I64LeU | F32Eq | F32Neq
+            | F32Lt | F32Gt | F32Le | F32Ge | F64Eq | F64Neq | F64Lt | F64Gt | F64Le | F64Ge => {
                 self.stack_depth -= 1; // 2 in, 1 out
             }
             // Conversion ops
-            I32TruncF32S | I32TruncF32U | I32TruncF64S | I32TruncF64U |
-            I64TruncF32S | I64TruncF32U | I64TruncF64S | I64TruncF64U => {
+            I32TruncF32S | I32TruncF32U | I32TruncF64S | I32TruncF64U | I64TruncF32S
+            | I64TruncF32U | I64TruncF64S | I64TruncF64U => {
                 self.stack_depth -= 0; // 1 in (float), 1 out (int)
             }
-            F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U |
-            F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U |
-            F32DemoteF64 | F64PromoteF32 |
-            I32ReinterpretF32 | I64ReinterpretF64 |
-            F32ReinterpretI32 | F64ReinterpretI64 => {
+            F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U | F64ConvertI32S
+            | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U | F32DemoteF64 | F64PromoteF32
+            | I32ReinterpretF32 | I64ReinterpretF64 | F32ReinterpretI32 | F64ReinterpretI64 => {
                 // 1 in, 1 out
             }
             // Memory ops
-            I32Load(_) | I64Load(_) | F32Load(_) | F64Load(_) |
-            I32Load8_S(_) | I32Load8_U(_) | I32Load16_S(_) | I32Load16_U(_) |
-            I64Load8_S(_) | I64Load8_U(_) | I64Load16_S(_) | I64Load16_U(_) |
-            I64Load32_S(_) | I64Load32_U(_) => {
+            I32Load(_) | I64Load(_) | F32Load(_) | F64Load(_) | I32Load8_S(_) | I32Load8_U(_)
+            | I32Load16_S(_) | I32Load16_U(_) | I64Load8_S(_) | I64Load8_U(_) | I64Load16_S(_)
+            | I64Load16_U(_) | I64Load32_S(_) | I64Load32_U(_) => {
                 self.stack_depth -= 0; // addr in, value out
             }
-            I32Store(_) | I64Store(_) | F32Store(_) | F64Store(_) |
-            I32Store8(_) | I32Store16(_) | I64Store8(_) | I64Store16(_) |
-            I64Store32(_) => {
+            I32Store(_) | I64Store(_) | F32Store(_) | F64Store(_) | I32Store8(_)
+            | I32Store16(_) | I64Store8(_) | I64Store16(_) | I64Store32(_) => {
                 self.stack_depth -= 2; // addr + value in, nothing out
             }
             MemorySize(_) | MemoryGrow(_) => {

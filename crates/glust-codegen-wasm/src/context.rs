@@ -4,9 +4,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use gleam_core::ast::{
-    Definition, TypedCustomType, TypedFunction, TypedImport, TypedModule,
-};
+use gleam_core::ast::{Definition, TypedCustomType, TypedFunction, TypedImport, TypedModule};
 use gleam_core::type_::{ModuleInterface, Type};
 
 use crate::types::{WasmType, WasmValueType};
@@ -114,7 +112,8 @@ impl Context {
         // Register imports
         for import in &module.definitions.imports {
             if let Some(alias) = import.used_name() {
-                ctx.imports.insert(import.module.to_string(), alias.to_string());
+                ctx.imports
+                    .insert(import.module.to_string(), alias.to_string());
             }
         }
 
@@ -132,7 +131,10 @@ impl Context {
     }
 
     /// Create a context with additional interfaces (for cross-module compilation).
-    pub fn with_interfaces(module: &TypedModule, interfaces: HashMap<String, ModuleInterface>) -> Self {
+    pub fn with_interfaces(
+        module: &TypedModule,
+        interfaces: HashMap<String, ModuleInterface>,
+    ) -> Self {
         let mut ctx = Self::from_typed(module);
         ctx.interfaces = interfaces;
         ctx
@@ -141,12 +143,16 @@ impl Context {
     /// Register a custom type.
     fn register_type(&mut self, ty: &TypedCustomType) {
         let name = ty.name.to_string();
-        let params = ty.typed_parameters.iter()
+        let params = ty
+            .typed_parameters
+            .iter()
             .filter_map(|p| match p.as_ref() {
                 gleam_core::type_::Type::Var { type_: tv } => {
                     if let gleam_core::type_::TypeVar::Generic { id } = tv.borrow().deref() {
                         Some(format!("T{}", id))
-                    } else { None }
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             })
@@ -154,7 +160,9 @@ impl Context {
 
         let mut constructors = Vec::new();
         for (tag, constructor) in ty.constructors.iter().enumerate() {
-            let fields = constructor.arguments.iter()
+            let fields = constructor
+                .arguments
+                .iter()
                 .map(|arg| arg.label.as_ref().map(|(_, n)| n.to_string()))
                 .collect();
             constructors.push(ConstructorInfo {
@@ -164,22 +172,27 @@ impl Context {
             });
         }
 
-        self.custom_types.insert(name.clone(), CustomTypeInfo {
-            name,
-            params,
-            constructors,
-            is_opaque: ty.opaque,
-        });
+        self.custom_types.insert(
+            name.clone(),
+            CustomTypeInfo {
+                name,
+                params,
+                constructors,
+                is_opaque: ty.opaque,
+            },
+        );
     }
 
     /// Register a function signature.
     fn register_function(&mut self, func: &TypedFunction) {
         if let Some((_, name)) = &func.name {
-            let params = func.arguments.iter()
+            let params = func
+                .arguments
+                .iter()
                 .map(|arg| self.type_to_wasm_value(&arg.type_))
                 .collect();
             let return_type = self.type_to_wasm_value(&func.return_type);
-            
+
             // Check if this is an external function
             let (is_import, import_module, import_name) = if let Some(ext) = &func.external_erlang {
                 (true, Some(ext.0.to_string()), Some(ext.1.to_string()))
@@ -189,14 +202,17 @@ impl Context {
                 (false, None, None)
             };
 
-            self.functions.insert(name.to_string(), FunctionSig {
-                name: name.to_string(),
-                params,
-                return_type,
-                is_import,
-                import_module,
-                import_name,
-            });
+            self.functions.insert(
+                name.to_string(),
+                FunctionSig {
+                    name: name.to_string(),
+                    params,
+                    return_type,
+                    is_import,
+                    import_module,
+                    import_name,
+                },
+            );
         }
     }
 
@@ -204,7 +220,12 @@ impl Context {
     fn type_to_wasm_value(&self, ty: &Type) -> WasmValueType {
         use gleam_core::type_::Type::*;
         match ty {
-            Named { name, module, arguments, .. } => {
+            Named {
+                name,
+                module,
+                arguments,
+                ..
+            } => {
                 // Resolve type aliases
                 if let Some(alias) = self.resolve_type_alias(name, module) {
                     return self.type_to_wasm_value(&alias.type_);
@@ -235,22 +256,27 @@ impl Context {
                     }
                 }
             }
-            Fn { arguments, return_, .. } => {
-                let params: Vec<_> = arguments.iter()
+            Fn {
+                arguments, return_, ..
+            } => {
+                let params: Vec<_> = arguments
+                    .iter()
                     .map(|a| self.type_to_wasm_value(a))
                     .collect();
                 let ret = Box::new(self.type_to_wasm_value(return_));
-                WasmValueType::Func { params, return_: ret }
-            }
-            Var { type_ } => {
-                match &*type_.borrow() {
-                    gleam_core::type_::TypeVar::Link { type_ } => self.type_to_wasm_value(type_),
-                    gleam_core::type_::TypeVar::Generic { id } => WasmValueType::TypeVar(*id),
-                    gleam_core::type_::TypeVar::Unbound { .. } => WasmValueType::I32,
+                WasmValueType::Func {
+                    params,
+                    return_: ret,
                 }
             }
+            Var { type_ } => match &*type_.borrow() {
+                gleam_core::type_::TypeVar::Link { type_ } => self.type_to_wasm_value(type_),
+                gleam_core::type_::TypeVar::Generic { id } => WasmValueType::TypeVar(*id),
+                gleam_core::type_::TypeVar::Unbound { .. } => WasmValueType::I32,
+            },
             Tuple { elements } => {
-                let types: Vec<_> = elements.iter()
+                let types: Vec<_> = elements
+                    .iter()
                     .map(|e| self.type_to_wasm_value(e))
                     .collect();
                 WasmValueType::Tuple(types)
@@ -259,11 +285,16 @@ impl Context {
     }
 
     /// Resolve a type alias.
-    fn resolve_type_alias(&self, name: &str, module: &str) -> Option<&gleam_core::type_::TypeAliasConstructor> {
+    fn resolve_type_alias(
+        &self,
+        name: &str,
+        module: &str,
+    ) -> Option<&gleam_core::type_::TypeAliasConstructor> {
         if module == "gleam" {
             return None;
         }
-        self.interfaces.get(module)
+        self.interfaces
+            .get(module)
             .and_then(|iface| iface.type_aliases.get(name))
     }
 

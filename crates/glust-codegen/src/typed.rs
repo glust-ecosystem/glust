@@ -62,12 +62,13 @@ pub fn generate_typed_package_with(
 /// The Rust module name for a Gleam module path.
 ///
 /// `my/mod` becomes `my_mod`; a module named `lib` is renamed because `lib.rs`
-/// is the crate root in the generated project.
+/// is the crate root in the generated project, and a module named `main` is
+/// renamed because `src/main.rs` is the binary crate root.
 pub fn rust_module_name(module: &str) -> String {
-    if module == "lib" {
-        "crate_lib".to_string()
-    } else {
-        module.replace("/", "_")
+    match module {
+        "lib" => "crate_lib".to_string(),
+        "main" => "crate_main".to_string(),
+        _ => module.replace("/", "_"),
     }
 }
 
@@ -267,7 +268,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "_".to_string());
             let ty = rust_type(&arg.type_, &mut generics, true, &ctx.current_module, ctx)?;
-            Ok(format!("{name}: {ty}"))
+            Ok((name, ty))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -279,9 +280,48 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         ctx,
     )?;
 
+    // FFI: an `@external(erlang, MODULE, FUNCTION)` function has no Gleam body;
+    // its `MODULE`/`FUNCTION` name the Rust path to call
+    // (`ports_crypto::hmac_sha1`, `serde_json::to_string`, `std::time::...`).
+    if let Some((module, external_function, _)) = &function.external_erlang {
+        let module = module.to_string();
+        let external_function = external_function.to_string();
+        out.push_line(format!(
+            "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
+            args.iter()
+                .map(|(n, t)| format!("{n}: {t}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        {
+            let _indent = out.indent();
+            let arg_names = args
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            // Local port modules (`ports_*`) live at the crate root and are
+            // referenced as `crate::ports_*`; `std::*` and external crates are
+            // referenced from the crate root without a prefix.
+            let target = if module == "std" || module.starts_with("std::") {
+                format!("{module}::{external_function}")
+            } else if module.starts_with("ports_") {
+                format!("crate::{module}::{external_function}")
+            } else {
+                format!("{module}::{external_function}")
+            };
+            out.push_line(format!("{target}({arg_names})"));
+        }
+        out.push_line("}");
+        return Ok(());
+    }
+
     out.push_line(format!(
         "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
-        args.join(", ")
+        args.iter()
+            .map(|(n, t)| format!("{n}: {t}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     {
         let _indent = out.indent();
@@ -355,7 +395,8 @@ fn emit_statements(
                     emit_assert(out, assignment, &statements[i + 1..], generics, ctx)?;
                     break;
                 }
-                let pattern = pattern_to_rust(&assignment.pattern, ctx)?;
+                let mut renderer = PatternRender::new(ctx);
+                let pattern = renderer.render(&assignment.pattern)?;
                 let value = expr_to_rust(&assignment.value, generics, ctx)?;
                 let sep = if i == last { "" } else { ";" };
                 out.push_line(format!("let {pattern} = {value}{sep}"));
@@ -413,23 +454,46 @@ fn emit_assert(
         Some(_) => bail!("dynamic `assert` messages are not supported yet"),
         None => "assertion failed".to_string(),
     };
-    let pattern = pattern_to_rust(&assignment.pattern, ctx)?;
+    let mut renderer = PatternRender::new(ctx);
+
+    // A list pattern matches a `Vec` via slice patterns, which require a
+    // borrowed subject; its bindings are then references.
+    let mut borrowed = Vec::new();
+    collect_list_bindings(&assignment.pattern, &mut borrowed);
+    let borrow_subject = !borrowed.is_empty();
+    for name in &borrowed {
+        ctx.borrowed_bindings.borrow_mut().insert(name.clone());
+    }
+
+    let pattern = renderer.render(&assignment.pattern)?;
+    let string_guard = renderer.into_guard();
+    let guard = match string_guard {
+        Some(extra) => format!(" if {extra}"),
+        None => String::new(),
+    };
 
     // Irrefutable patterns are plain `let` bindings.
     if pattern_is_irrefutable(&assignment.pattern) {
         out.push_line(format!("let {pattern} = {value};"));
+        for name in &borrowed {
+            ctx.borrowed_bindings.borrow_mut().remove(name);
+        }
         return emit_statements(out, rest, generics, ctx);
     }
 
     // Refutable patterns: `match` on the value, panicking on failure.
-    out.push_line(format!("match {value} {{"));
+    out.push_line(if borrow_subject {
+        format!("match {value}.as_slice() {{")
+    } else {
+        format!("match {value} {{")
+    });
     {
         let _indent = out.indent();
         if rest.is_empty() {
-            out.push_line(format!("{pattern} => {{}},"));
+            out.push_line(format!("{pattern}{guard} => {{}},"));
         } else {
             let mut arm = Emitter::new();
-            arm.push_line(format!("{pattern} => {{"));
+            arm.push_line(format!("{pattern}{guard} => {{"));
             {
                 let _indent = arm.indent();
                 emit_statements(&mut arm, rest, generics, ctx)?;
@@ -440,6 +504,10 @@ fn emit_assert(
         out.push_line(format!("_ => panic!(\"{panic_message}\"),"));
     }
     out.push_line("}");
+
+    for name in &borrowed {
+        ctx.borrowed_bindings.borrow_mut().remove(name);
+    }
     Ok(())
 }
 
@@ -469,7 +537,19 @@ fn expr_to_rust(
                 Ok(literal)
             }
         }
-        TypedExpr::Var { name, .. } => Ok(var_to_rust(name, ctx)),
+        TypedExpr::Var {
+            name, constructor, ..
+        } => {
+            if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
+                if type_is_copy(&constructor.type_) {
+                    Ok(format!("*({name})"))
+                } else {
+                    Ok(format!("{name}.clone()"))
+                }
+            } else {
+                Ok(var_to_rust(name, ctx))
+            }
+        }
         TypedExpr::Block { statements, .. } => {
             let mut out = Emitter::new();
             out.push_line("{");
@@ -735,7 +815,7 @@ fn render_arg(
     ctx: &Context,
 ) -> Result<String> {
     let code = expr_to_rust(&arg.value, generics, ctx)?;
-    if arg_needs_clone(&arg.value) {
+    if arg_needs_clone(&arg.value, ctx) {
         Ok(format!("{code}.clone()"))
     } else {
         Ok(code)
@@ -744,9 +824,16 @@ fn render_arg(
 
 /// Whether a call argument must be cloned: a variable whose type is a
 /// non-Copy concrete type (`String`, `Vec`, `Result`, `Option`, user types).
-fn arg_needs_clone(expr: &TypedExpr) -> bool {
+/// Variables bound by a list pattern of a borrowed subject are already cloned
+/// (or dereferenced, for Copy types) when the variable expression is rendered.
+fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
     match expr {
-        TypedExpr::Var { constructor, .. } => !type_is_copy(&constructor.type_),
+        TypedExpr::Var {
+            name, constructor, ..
+        } => {
+            !ctx.borrowed_bindings.borrow().contains(name.as_str())
+                && !type_is_copy(&constructor.type_)
+        }
         _ => false,
     }
 }
@@ -945,22 +1032,54 @@ fn case_to_rust(
     }
 
     let mut out = Emitter::new();
-    let subject = expr_to_rust(subject, generics, ctx)?;
-    out.push_line("#[allow(unused_variables)]");
-    out.push_line(format!("match {subject} {{"));
+    let subject_code = expr_to_rust(subject, generics, ctx)?;
+
+    // A `List` subject is matched with slice patterns (`[a, b]`), which Rust
+    // only allows against a reference, so the subject is borrowed and the
+    // variables bound by list patterns become references that must be
+    // dereferenced/cloned on use.
+    let borrow_subject = is_list_type(&subject.type_());
+    let mut borrowed = Vec::new();
+    if borrow_subject {
+        for clause in clauses {
+            collect_list_bindings(&clause.pattern[0], &mut borrowed);
+        }
+        for name in &borrowed {
+            ctx.borrowed_bindings.borrow_mut().insert(name.clone());
+        }
+    }
+
+    out.push_line(if borrow_subject {
+        format!("match {subject_code}.as_slice() {{")
+    } else {
+        format!("match {subject_code} {{")
+    });
     {
         let _indent = out.indent();
         for clause in clauses {
-            let pattern = pattern_to_rust(&clause.pattern[0], ctx)?;
+            let mut renderer = PatternRender::new(ctx);
+            let pattern = renderer.render(&clause.pattern[0])?;
             let guard = match &clause.guard {
                 Some(guard) => format!(" if {}", guard_to_rust(guard, ctx)?),
                 None => String::new(),
+            };
+            let string_guard = renderer.into_guard();
+            let guard = match string_guard {
+                Some(extra) if guard.is_empty() => format!(" if {extra}"),
+                Some(extra) => format!("{guard} && {extra}"),
+                None => guard,
             };
             let then = expr_to_rust(&clause.then, generics, ctx)?;
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
     }
     out.push_line("}");
+
+    if borrow_subject {
+        for name in &borrowed {
+            ctx.borrowed_bindings.borrow_mut().remove(name);
+        }
+    }
     Ok(out.finish_inline())
 }
 
@@ -1013,31 +1132,48 @@ fn case_multi_to_rust(
 ) -> Result<String> {
     let mut out = Emitter::new();
 
-    // Build the tuple subject expression
+    // List-typed subjects are borrowed (slice patterns need a reference); the
+    // variables bound by their list patterns are tracked as borrowed.
+    let mut borrowed = Vec::new();
     let subject_exprs = subjects
         .iter()
-        .map(|s| expr_to_rust(s, generics, ctx))
+        .enumerate()
+        .map(|(i, s)| {
+            if is_list_type(&s.type_()) {
+                for clause in clauses {
+                    collect_list_bindings(&clause.pattern[i], &mut borrowed);
+                }
+                Ok(format!("{}.as_slice()", expr_to_rust(s, generics, ctx)?))
+            } else {
+                expr_to_rust(s, generics, ctx)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
+    for name in &borrowed {
+        ctx.borrowed_bindings.borrow_mut().insert(name.clone());
+    }
+
+    // Build the tuple subject expression
     let subject = if subject_exprs.len() == 1 {
         subject_exprs[0].clone()
     } else {
         format!("({})", subject_exprs.join(", "))
     };
 
-    out.push_line("#[allow(unused_variables)]");
     out.push_line(format!("match {subject} {{"));
     {
         let _indent = out.indent();
         for clause in clauses {
             // Each clause's pattern is a MultiPattern (one pattern per subject)
             // We need to render it as a tuple pattern
+            let mut renderer = PatternRender::new(ctx);
             let pattern = if clause.pattern.len() == 1 {
-                pattern_to_rust(&clause.pattern[0], ctx)?
+                renderer.render(&clause.pattern[0])?
             } else {
                 let items = clause
                     .pattern
                     .iter()
-                    .map(|p| pattern_to_rust(p, ctx))
+                    .map(|p| renderer.render(p))
                     .collect::<Result<Vec<_>>>()?;
                 format!("({})", items.join(", "))
             };
@@ -1045,11 +1181,21 @@ fn case_multi_to_rust(
                 Some(guard) => format!(" if {}", guard_to_rust(guard, ctx)?),
                 None => String::new(),
             };
+            let string_guard = renderer.into_guard();
+            let guard = match string_guard {
+                Some(extra) if guard.is_empty() => format!(" if {extra}"),
+                Some(extra) => format!("{guard} && {extra}"),
+                None => guard,
+            };
             let then = expr_to_rust(&clause.then, generics, ctx)?;
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
     }
     out.push_line("}");
+
+    for name in &borrowed {
+        ctx.borrowed_bindings.borrow_mut().remove(name);
+    }
     Ok(out.finish_inline())
 }
 
@@ -1072,108 +1218,230 @@ fn classify_bool_pattern(patterns: &MultiPattern<Arc<Type>>) -> BoolPattern {
     }
 }
 
-fn pattern_to_rust(pattern: &Pattern<Arc<Type>>, ctx: &Context) -> Result<String> {
-    match pattern {
-        Pattern::Int { value, .. } => Ok(format!("{value}i64")),
-        Pattern::Float { value, .. } => Ok(value.to_string()),
-        Pattern::String { value, .. } => Ok(escape_string(value)),
-        Pattern::Variable { name, .. } => Ok(name.to_string()),
-        Pattern::Discard { .. } => Ok("_".to_string()),
-        Pattern::Assign { name, pattern, .. } => {
-            Ok(format!("{name} @ {}", pattern_to_rust(pattern, ctx)?))
+/// Renders patterns for a `case` clause, turning `Pattern::String` into a
+/// fresh variable plus an equality guard (a `&str` literal pattern cannot match
+/// an owned `String` directly in Rust).
+struct PatternRender<'a> {
+    ctx: &'a Context,
+    counter: usize,
+    guards: Vec<String>,
+}
+
+impl<'a> PatternRender<'a> {
+    fn new(ctx: &'a Context) -> Self {
+        Self {
+            ctx,
+            counter: 0,
+            guards: Vec::new(),
         }
-        Pattern::Tuple { elements, .. } => {
-            let items = elements
-                .iter()
-                .map(|p| pattern_to_rust(p, ctx))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(format!("({})", items.join(", ")))
+    }
+
+    /// The guard conditions accumulated from string-literal patterns, joined
+    /// with `&&`, or `None` when there were none.
+    fn into_guard(self) -> Option<String> {
+        if self.guards.is_empty() {
+            None
+        } else {
+            Some(self.guards.join(" && "))
         }
-        Pattern::List { elements, tail, .. } => {
-            let items = elements
-                .iter()
-                .map(|p| pattern_to_rust(p, ctx))
-                .collect::<Result<Vec<_>>>()?;
-            let rest = match tail {
-                Some(tail) => {
-                    let inner = pattern_to_rust(&tail.pattern, ctx)?;
-                    format!(", ..{inner}")
+    }
+
+    fn render(&mut self, pattern: &Pattern<Arc<Type>>) -> Result<String> {
+        match pattern {
+            Pattern::String { value, .. } => {
+                let name = format!("__s{}", self.counter);
+                self.counter += 1;
+                let lit = escape_string(value);
+                // `__sN` may be an owned `String` or a borrowed `&String`
+                // (from a list pattern); `.as_str()` works for both.
+                self.guards.push(format!("{name}.as_str() == {lit}"));
+                Ok(name)
+            }
+            Pattern::Int { value, .. } => Ok(format!("{value}i64")),
+            Pattern::Float { value, .. } => Ok(value.to_string()),
+            Pattern::Variable { name, .. } => Ok(name.to_string()),
+            Pattern::Discard { .. } => Ok("_".to_string()),
+            Pattern::Assign { name, pattern, .. } => {
+                Ok(format!("{name} @ {}", self.render(pattern)?))
+            }
+            Pattern::Tuple { elements, .. } => {
+                let items = elements
+                    .iter()
+                    .map(|p| self.render(p))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("({})", items.join(", ")))
+            }
+            Pattern::List { elements, tail, .. } => {
+                let items = elements
+                    .iter()
+                    .map(|p| self.render(p))
+                    .collect::<Result<Vec<_>>>()?;
+                let rest = match tail {
+                    Some(tail) => {
+                        let inner = self.render(&tail.pattern)?;
+                        format!(", ..{inner}")
+                    }
+                    None => String::new(),
+                };
+                Ok(format!("[{}]{rest}", items.join(", ")))
+            }
+            Pattern::BitArray { segments, .. } => {
+                let items = segments
+                    .iter()
+                    .map(|seg| self.render(&seg.value))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("vec![{}]", items.join(", ")))
+            }
+            Pattern::Constructor {
+                name,
+                arguments,
+                type_,
+                ..
+            } => {
+                if let Some(prelude) = prelude_constructor(name.as_str()) {
+                    if arguments.is_empty() {
+                        return Ok(prelude.to_string());
+                    }
+                    let args = arguments
+                        .iter()
+                        .map(|arg| self.render(&arg.value))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(format!("{prelude}({})", args.join(", ")));
                 }
-                None => String::new(),
-            };
-            Ok(format!("[{}]{rest}", items.join(", ")))
-        }
-        Pattern::BitArray { segments, .. } => {
-            let items = segments
-                .iter()
-                .map(|seg| pattern_to_rust(&seg.value, ctx))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(format!("vec![{}]", items.join(", ")))
-        }
-        Pattern::Constructor {
-            name,
-            arguments,
-            type_,
-            ..
-        } => {
-            if let Some(prelude) = prelude_constructor(name.as_str()) {
-                if arguments.is_empty() {
-                    return Ok(prelude.to_string());
-                }
+
+                let Some(info) = record_info(name.as_str(), type_, self.ctx) else {
+                    bail!("unknown constructor in pattern: {name}");
+                };
+
                 let args = arguments
                     .iter()
-                    .map(|arg| pattern_to_rust(&arg.value, ctx))
+                    .map(|arg| self.render(&arg.value))
                     .collect::<Result<Vec<_>>>()?;
-                return Ok(format!("{prelude}({})", args.join(", ")));
-            }
 
-            let Some(info) = record_info(name.as_str(), type_, ctx) else {
-                bail!("unknown constructor in pattern: {name}");
-            };
-
-            let args = arguments
-                .iter()
-                .map(|arg| pattern_to_rust(&arg.value, ctx))
-                .collect::<Result<Vec<_>>>()?;
-
-            if arguments.iter().any(|arg| arg.label.is_some()) {
-                let named = arguments
-                    .iter()
-                    .filter(|arg| arg.label.is_some())
-                    .map(|arg| {
-                        let label = arg.label.as_ref().expect("filtered above");
-                        Ok(format!("{label}: {}", pattern_to_rust(&arg.value, ctx)?))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if info.fields.iter().any(|field| field.is_some()) {
+                if arguments.iter().any(|arg| arg.label.is_some()) {
+                    let named = arguments
+                        .iter()
+                        .filter(|arg| arg.label.is_some())
+                        .map(|arg| {
+                            let label = arg.label.as_ref().expect("filtered above");
+                            Ok(format!("{label}: {}", self.render(&arg.value)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if info.fields.iter().any(|field| field.is_some()) {
+                        Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
+                    } else {
+                        Ok(format!("{}({})", info.path, named.join(", ")))
+                    }
+                } else if args.is_empty() {
+                    Ok(info.path)
+                } else if info.fields.iter().any(|field| field.is_some()) {
+                    let named = info
+                        .fields
+                        .iter()
+                        .zip(args)
+                        .map(|(label, code)| match label {
+                            Some(label) => Ok(format!("{label}: {code}")),
+                            None => bail!("unlabelled field in positional record pattern"),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
                 } else {
-                    Ok(format!("{}({})", info.path, named.join(", ")))
+                    Ok(format!("{}({})", info.path, args.join(", ")))
                 }
-            } else if args.is_empty() {
-                Ok(info.path)
-            } else if info.fields.iter().any(|field| field.is_some()) {
-                let named = info
-                    .fields
-                    .iter()
-                    .zip(args)
-                    .map(|(label, code)| match label {
-                        Some(label) => Ok(format!("{label}: {code}")),
-                        None => bail!("unlabelled field in positional record pattern"),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
-            } else {
-                Ok(format!("{}({})", info.path, args.join(", ")))
+            }
+            other => bail!("pattern not supported in Milestone 2: {other:?}"),
+        }
+    }
+}
+
+/// Collect every variable bound anywhere inside a `Pattern::List` subtree.
+/// Such variables are matched against a borrowed subject (`match &vec`), so
+/// they are Rust references at runtime.
+fn collect_list_bindings(pattern: &Pattern<Arc<Type>>, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::List { elements, tail, .. } => {
+            for element in elements {
+                collect_all_vars(element, out);
+            }
+            if let Some(tail) = tail {
+                collect_all_vars(&tail.pattern, out);
             }
         }
-        other => bail!("pattern not supported in Milestone 2: {other:?}"),
+        Pattern::Tuple { elements, .. } => {
+            for element in elements {
+                collect_list_bindings(element, out);
+            }
+        }
+        Pattern::Constructor { arguments, .. } => {
+            for arg in arguments {
+                collect_list_bindings(&arg.value, out);
+            }
+        }
+        Pattern::Assign { pattern, .. } => collect_list_bindings(pattern, out),
+        _ => {}
+    }
+}
+
+/// Collect all variable and assignment names in a pattern subtree.
+fn collect_all_vars(pattern: &Pattern<Arc<Type>>, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Variable { name, .. } => out.push(name.to_string()),
+        Pattern::Assign { name, pattern, .. } => {
+            out.push(name.to_string());
+            collect_all_vars(pattern, out);
+        }
+        Pattern::Tuple { elements, .. } => {
+            for element in elements {
+                collect_all_vars(element, out);
+            }
+        }
+        Pattern::List { elements, tail, .. } => {
+            for element in elements {
+                collect_all_vars(element, out);
+            }
+            if let Some(tail) = tail {
+                collect_all_vars(&tail.pattern, out);
+            }
+        }
+        Pattern::Constructor { arguments, .. } => {
+            for arg in arguments {
+                collect_all_vars(&arg.value, out);
+            }
+        }
+        Pattern::BitArray { segments, .. } => {
+            for seg in segments {
+                collect_all_vars(&seg.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a type is `gleam.List`, following type-variable links.
+fn is_list_type(ty: &Type) -> bool {
+    match ty {
+        Type::Named { name, module, .. } => name == "List" && module == "gleam",
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => is_list_type(type_),
+            TypeVar::Unbound { .. } | TypeVar::Generic { .. } => false,
+        },
+        _ => false,
     }
 }
 
 fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String> {
     match guard {
-        ClauseGuard::Var { name, .. } => Ok(var_to_rust(name, ctx)),
+        ClauseGuard::Var { name, type_, .. } => {
+            if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
+                if type_is_copy(type_) {
+                    Ok(format!("*({name})"))
+                } else {
+                    Ok(format!("{name}.clone()"))
+                }
+            } else {
+                Ok(var_to_rust(name, ctx))
+            }
+        }
         ClauseGuard::Not { expression, .. } => {
             Ok(format!("!({})", guard_to_rust(expression, ctx)?))
         }
@@ -1282,6 +1550,7 @@ fn prelude_constructor(name: &str) -> Option<&'static str> {
     match name {
         "True" => Some("true"),
         "False" => Some("false"),
+        "Nil" => Some("()"),
         "Ok" => Some("Ok"),
         "Error" => Some("Err"),
         "Some" => Some("Some"),

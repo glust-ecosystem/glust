@@ -1,0 +1,6 @@
+name = "glust_benchmarks"
+version = "1.0.0"
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = "~> 0.35"

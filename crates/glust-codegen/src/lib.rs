@@ -31,6 +31,11 @@ pub(crate) struct Context {
     /// Type interfaces of every module in the package, keyed by Gleam module
     /// name (`my/mod`), used to resolve imported record fields and variants.
     pub(crate) interfaces: HashMap<String, gleam_core::type_::ModuleInterface>,
+    /// Variable names bound inside a list pattern of a `case` whose subject is
+    /// a `List`. Such patterns match a borrowed subject (`match &vec`), so the
+    /// bindings are Rust references and must be dereferenced (Copy types) or
+    /// cloned (everything else) on use.
+    pub(crate) borrowed_bindings: std::cell::RefCell<HashSet<String>>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -55,6 +60,7 @@ impl Context {
             constructors: HashMap::new(),
             current_module: String::new(),
             interfaces: HashMap::new(),
+            borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
         };
 
         for targeted in &module.definitions {
@@ -88,6 +94,7 @@ impl Context {
             constructors: HashMap::new(),
             current_module: module_name.to_string(),
             interfaces: interfaces.clone(),
+            borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
         };
 
         for import in imports {
@@ -803,6 +810,7 @@ fn prelude_constructor(name: &str) -> Option<&'static str> {
     match name {
         "True" => Some("true"),
         "False" => Some("false"),
+        "Nil" => Some("()"),
         "Ok" => Some("Ok"),
         "Error" => Some("Err"),
         "Some" => Some("Some"),

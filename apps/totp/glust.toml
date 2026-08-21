@@ -1,0 +1,15 @@
+[package]
+name = "totp"
+version = "0.1.0"
+description = "CLI TOTP manager: otpauth:// URIs, encrypted JSON storage, secret export"
+
+# FFI mappings: every entry is linked into the generated Cargo.toml. The key is
+# the dependency name, `version` is the Cargo version requirement.
+[ffi.mappings]
+serde_json = { crate_name = "serde_json", version = "1" }
+serde = { crate_name = "serde", version = "1", features = ["derive"] }
+data-encoding = { crate_name = "data-encoding", version = "2" }
+hmac = { crate_name = "hmac", version = "0.12" }
+sha1 = { crate_name = "sha1", version = "0.10" }
+sha2 = { crate_name = "sha2", version = "0.10" }
+chacha20poly1305 = { crate_name = "chacha20poly1305", version = "0.10" }

@@ -448,6 +448,35 @@ pub mod ffi {
         }
     }
 
+    /// The Rust crates a package's `@external` bindings pull in.
+    ///
+    /// Glust's convention is that an `@external(erlang, MODULE, FN)` binding's
+    /// `MODULE` names the Rust path to call. Paths that are `std::...` or
+    /// `ports_...` (hand-written port modules shipped with the package) are not
+    /// crates.io dependencies; any other top-level path segment is a crate that
+    /// must be added to the generated `Cargo.toml`.
+    pub fn collect_rust_deps(modules: &[(String, TypedModule)]) -> Vec<String> {
+        let mut deps = Vec::new();
+        for (_, module) in modules {
+            for binding in detect_external_bindings(module) {
+                let top = binding
+                    .erlang_module
+                    .split("::")
+                    .next()
+                    .unwrap_or(&binding.erlang_module)
+                    .to_string();
+                if top == "std" || top.starts_with("ports_") {
+                    continue;
+                }
+                if !deps.contains(&top) {
+                    deps.push(top);
+                }
+            }
+        }
+        deps.sort();
+        deps
+    }
+
     /// Represents a function signature for FFI purposes.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct FunctionSignature {

@@ -4,9 +4,7 @@ import gleam/string
 import gleam/int
 
 /// BitArrays are a sequence of binary data of any length.
-@external(erlang, "bitarray", "bitarray")
-@external(javascript, "Uint8Array", "Uint8Array")
-pub opaque type BitArray
+/// The `BitArray` type itself lives in the prelude, as in the standard library.
 
 /// Converts a UTF-8 `String` type into a `BitArray`.
 pub fn from_string(x: String) -> BitArray {
