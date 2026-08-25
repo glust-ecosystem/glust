@@ -123,7 +123,7 @@ pub fn gleam_type_to_wasm(ty: &gleam_core::type_::Type) -> WasmValueType {
             ("Result", "gleam") => WasmValueType::ResultRef,
             ("Option", "gleam") | ("Option", "gleam/option") => WasmValueType::OptionRef,
             ("BitArray", "gleam") => WasmValueType::BytesRef,
-            (name, module) if module == "gleam" => WasmValueType::OpaqueRef(name.to_string()),
+            (name, "gleam") => WasmValueType::OpaqueRef(name.to_string()),
             (name, _) => WasmValueType::CustomRef(name.to_string()),
         },
         Fn {

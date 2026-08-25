@@ -17,6 +17,13 @@ pub fn divide(a: Int, b: Int) -> Result(Int, Nil) {
   }
 }
 
+pub fn remainder(a: Int, b: Int) -> Result(Int, Nil) {
+  case b {
+    0 -> Error(Nil)
+    _ -> Ok(a % b)
+  }
+}
+
 pub fn to_string(x: Int) -> String {
   todo
 }

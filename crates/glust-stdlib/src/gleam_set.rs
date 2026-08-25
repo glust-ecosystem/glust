@@ -1,0 +1,107 @@
+//! Rust implementation of `gleam/set`.
+//!
+//! Uses `Vec<K>` internally for simplicity.
+
+pub type Set<K> = Vec<K>;
+
+pub fn new<K>() -> Vec<K> {
+    Vec::new()
+}
+
+pub fn insert<K: PartialEq>(mut set: Vec<K>, member: K) -> Vec<K> {
+    if !set.contains(&member) {
+        set.push(member);
+    }
+    set
+}
+
+pub fn contains<K: PartialEq>(set: Vec<K>, member: &K) -> bool {
+    set.contains(member)
+}
+
+pub fn delete<K: PartialEq>(mut set: Vec<K>, member: &K) -> Vec<K> {
+    set.retain(|e| e != member);
+    set
+}
+
+pub fn to_list<K>(set: Vec<K>) -> Vec<K> {
+    set
+}
+
+pub fn from_list<K: PartialEq + Clone>(list: Vec<K>) -> Vec<K> {
+    let mut set = Vec::new();
+    for e in list {
+        set = insert(set, e);
+    }
+    set
+}
+
+pub fn size<K>(set: Vec<K>) -> i64 {
+    set.len() as i64
+}
+
+pub fn fold<K, T>(set: Vec<K>, initial: T, fun: impl Fn(T, &K) -> T) -> T {
+    set.iter().fold(initial, |acc, k| fun(acc, k))
+}
+
+pub fn any<K>(set: Vec<K>, predicate: impl Fn(&K) -> bool) -> bool {
+    set.iter().any(predicate)
+}
+
+pub fn all<K>(set: Vec<K>, predicate: impl Fn(&K) -> bool) -> bool {
+    set.iter().all(predicate)
+}
+
+pub fn map<K: PartialEq + Clone, U: PartialEq + Clone>(
+    set: Vec<K>,
+    fun: impl Fn(K) -> U,
+) -> Vec<U> {
+    set.into_iter().map(fun).collect()
+}
+
+pub fn filter<K: PartialEq + Clone>(set: Vec<K>, predicate: impl Fn(&K) -> bool) -> Vec<K> {
+    set.into_iter().filter(|e| predicate(e)).collect()
+}
+
+pub fn take<K: PartialEq + Clone>(set: Vec<K>, members: Vec<K>) -> Vec<K> {
+    set.into_iter().filter(|e| members.contains(e)).collect()
+}
+
+pub fn drop<K: PartialEq + Clone>(set: Vec<K>, members: Vec<K>) -> Vec<K> {
+    set.into_iter().filter(|e| !members.contains(e)).collect()
+}
+
+pub fn union<K: PartialEq + Clone>(mut set_a: Vec<K>, set_b: Vec<K>) -> Vec<K> {
+    for e in set_b {
+        if !set_a.contains(&e) {
+            set_a.push(e);
+        }
+    }
+    set_a
+}
+
+pub fn intersection<K: PartialEq + Clone>(set_a: Vec<K>, set_b: Vec<K>) -> Vec<K> {
+    set_a.into_iter().filter(|e| set_b.contains(e)).collect()
+}
+
+pub fn difference<K: PartialEq + Clone>(set_a: Vec<K>, set_b: Vec<K>) -> Vec<K> {
+    set_a.into_iter().filter(|e| !set_b.contains(e)).collect()
+}
+
+pub fn is_subset<K: PartialEq>(set_a: Vec<K>, set_b: Vec<K>) -> bool {
+    set_a.iter().all(|e| set_b.contains(e))
+}
+
+pub fn is_disjoint<K: PartialEq>(set_a: Vec<K>, set_b: Vec<K>) -> bool {
+    !set_a.iter().any(|e| set_b.contains(e))
+}
+
+pub fn symmetric_difference<K: PartialEq + Clone>(set_a: Vec<K>, set_b: Vec<K>) -> Vec<K> {
+    let in_a_not_b: Vec<K> = set_a
+        .iter()
+        .filter(|e| !set_b.contains(e))
+        .cloned()
+        .collect();
+    let in_b_not_a: Vec<K> = set_b.into_iter().filter(|e| !set_a.contains(e)).collect();
+    in_a_not_b.into_iter().chain(in_b_not_a).collect()
+}

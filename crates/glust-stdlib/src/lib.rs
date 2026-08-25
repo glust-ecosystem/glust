@@ -21,10 +21,17 @@
 
 pub mod gleam_bit_array;
 pub mod gleam_bool;
+pub mod gleam_bytes_tree;
+pub mod gleam_dict;
 pub mod gleam_float;
+pub mod gleam_function;
 pub mod gleam_int;
 pub mod gleam_io;
 pub mod gleam_list;
 pub mod gleam_option;
+pub mod gleam_order;
+pub mod gleam_pair;
 pub mod gleam_result;
+pub mod gleam_set;
 pub mod gleam_string;
+pub mod gleam_string_tree;

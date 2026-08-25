@@ -315,10 +315,13 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
                 .collect::<Vec<_>>()
                 .join(", ");
             // `[ffi.mappings]` entries with a `module` (port) target route the
-            // binding through a crate-local port module; otherwise the module
-            // string is the Rust path itself (`std::*`, `ports_*`, or a crate).
+            // binding through a crate-local port module, called by its GLEAM
+            // name — a port module implements the Gleam API (that is the
+            // contract the LLM generator prompts for and the compile gate
+            // verifies). Otherwise the module string is the Rust path itself
+            // (`std::*`, `ports_*`, or a crate) called by the external FN name.
             let target = if let Some(port) = ctx.external_routing.get(&module) {
-                format!("crate::{port}::{external_function}")
+                format!("crate::{port}::{name}")
             } else if module == "std" || module.starts_with("std::") {
                 format!("{module}::{external_function}")
             } else if module.starts_with("ports_") {
@@ -792,6 +795,27 @@ fn render_call(
                 .iter()
                 .map(|arg| render_arg(arg, generics, ctx))
                 .collect::<Result<Vec<_>>>()?;
+            // For Ok/Error constructors on Result types, add a type annotation
+            // to help Rust infer both generic parameters
+            // (e.g. `Ok::<i64, ()>(value)`).
+            if matches!(name.as_str(), "Ok" | "Error") {
+                if let Type::Named { arguments, .. } = call_type {
+                    if arguments.len() == 2 {
+                        let tys: Result<Vec<String>> = arguments
+                            .iter()
+                            .map(|a| rust_type_params(a, generics, &ctx.current_module, ctx))
+                            .collect();
+                        if let Ok(tys) = tys {
+                            return Ok(format!(
+                                "{prelude}::<{}, {}>({})",
+                                tys[0],
+                                tys[1],
+                                args.join(", ")
+                            ));
+                        }
+                    }
+                }
+            }
             return Ok(format!("{prelude}({})", args.join(", ")));
         }
         if let Some(info) = record_info(name, call_type, ctx) {
@@ -1860,9 +1884,13 @@ pub fn external_ffi_signatures(module: &TypedModule) -> Result<Vec<FfiSignature>
         let mut generics = HashMap::new();
         let mut args = Vec::new();
         for argument in &function.arguments {
+            // Prefer the variable name; labelled-only args fall back to their
+            // label. Discards (`_`) keep the placeholder — the LLM harness
+            // synthesizes a valid identifier for those.
             let name = argument
                 .names
-                .get_label()
+                .get_variable_name()
+                .or_else(|| argument.names.get_label())
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "_".to_string());
             let ty = rust_type(

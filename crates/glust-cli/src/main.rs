@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::GlustConfig;
 use anyhow::{bail, Context, Result};
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
@@ -117,7 +118,22 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
     // One Rust module per Gleam module, plus a `lib.rs` declaring them all.
     // Stdlib modules are copied in as hand-written Rust implementations.
     let mut lib = String::new();
-    let (transpiled, typed) = transpile_package(&sources, &root)?;
+    let config = GlustConfig::load(&root)?;
+    // `[ffi.mappings.<ext>] module = "ports_x"` routes wrappers that call
+    // `ext::*` to the local port module instead (`crate::ports_x::*`).
+    let external_routing: std::collections::HashMap<String, String> = config
+        .ffi
+        .as_ref()
+        .map(|ffi| {
+            ffi.mappings
+                .iter()
+                .filter_map(|(ext, mapping)| {
+                    mapping.module.clone().map(|module| (ext.clone(), module))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (transpiled, typed) = transpile_package(&sources, &root, &external_routing)?;
     for (module, rust) in &transpiled {
         lib.push_str(&format!("pub mod {module};\n"));
         fs::write(src_dir.join(format!("{module}.rs")), rust)
@@ -135,10 +151,10 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
     // FFI: `@external` functions can point at hand-written Rust port modules
     // (`ports_*`) and at crates.io dependencies. Ports live in the project's
     // `ports/` directory and are copied in as sibling modules; external crates
-    // become Cargo dependencies. Every `[ffi.mappings]` entry in glust.toml is
-    // linked (ports reference crates internally), and `@external` bindings that
-    // name a crate directly are added too (version from the mapping).
-    let config = config::GlustConfig::load(&root)?;
+    // become Cargo dependencies. Every `[ffi.mappings]` entry is linked under
+    // its `crate_name` (the table key may be an Erlang module alias), and
+    // `@external` bindings that name a crate directly are added too (version
+    // from the mapping).
     let mut deps: Vec<(String, String)> = Vec::new();
     // The hand-written stdlib bridge depends on `base64` and `hex`; those are
     // always required.
@@ -153,25 +169,29 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
         }
     }
     if let Some(ffi) = &config.ffi {
-        for (dep, mapping) in &ffi.mappings {
-            if !deps.iter().any(|(name, _)| name == dep) {
-                let version = mapping
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| mapping.crate_name.clone());
-                let spec = match &mapping.features {
-                    Some(features) if !features.is_empty() => {
-                        let list = features
-                            .iter()
-                            .map(|f| format!("\"{f}\""))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("{{ version = \"{version}\", features = [{list}] }}")
-                    }
-                    _ => format!("\"{version}\""),
-                };
-                deps.push((dep.clone(), spec));
+        for mapping in ffi.mappings.values() {
+            if mapping.crate_name.is_empty() {
+                continue;
             }
+            if deps.iter().any(|(name, _)| name == &mapping.crate_name) {
+                continue;
+            }
+            let version = mapping
+                .version
+                .clone()
+                .unwrap_or_else(|| mapping.crate_name.clone());
+            let spec = match &mapping.features {
+                Some(features) if !features.is_empty() => {
+                    let list = features
+                        .iter()
+                        .map(|f| format!("\"{f}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{{ version = \"{version}\", features = [{list}] }}")
+                }
+                _ => format!("\"{version}\""),
+            };
+            deps.push((mapping.crate_name.clone(), spec));
         }
     }
     deps.sort();
@@ -257,8 +277,13 @@ type Transpiled = (Vec<(String, String)>, Option<Vec<(String, TypedModule)>>);
 /// LLM: generate one Rust port module per external module, verify it compiles
 /// against the exact signatures codegen will call, and record the routing in
 /// `glust.toml`. Never touches `.gleam` sources.
+///
+/// LLM settings come from the global `glust/llm.json` (XDG config dir) and
+/// the project's `[ffi.llm]`; per-field, the project wins. At least one of
+/// the two must be present.
 fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
-    use glust_llm::{BindingRequest, GenAiResponder, LlmOptions, Responder, Skill};
+    use glust_llm::config as llm_config;
+    use glust_llm::{BindingRequest, GenAiResponder, Responder, Skill};
     use std::collections::HashMap;
 
     let root = Utf8PathBuf::from_path_buf(root.to_path_buf())
@@ -267,17 +292,30 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
         bail!("project path is not a directory: {root}");
     }
 
-    let config = config::GlustConfig::load(&root)?;
-    let Some(llm_config) = config.ffi.as_ref().and_then(|ffi| ffi.llm.clone()) else {
+    let config = GlustConfig::load(&root)?;
+    let llm_config = config.ffi.as_ref().and_then(|ffi| ffi.llm.clone());
+    let global = glust_llm::config::load_global().context("load global LLM config")?;
+    if llm_config.is_none() && global.is_none() {
         bail!(
-            "no `[ffi.llm]` section in {}/glust.toml; add e.g.\n\
+            "no LLM configuration found; either add `[ffi.llm]` to {}/glust.toml:\n\
              \x20 [ffi.llm]\n\
              \x20 provider = \"minimax\"\n\
              \x20 model = \"MiniMax-M3\"\n\
-             and export the API key (MINIMAX_API_KEY)",
-            root.as_str()
+             or create a global config (e.g. {}):\n\
+             \x20 {{ \"model\": \"minimax/MiniMax-M3\" }}\n\
+             then export the API key (MINIMAX_API_KEY)",
+            root.as_str(),
+            glust_llm::config::find_global_config()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "$XDG_CONFIG_HOME/glust/llm.json".to_string()),
         );
-    };
+    }
+    if let Some(g) = &global {
+        info!(
+            "using global LLM config from {}",
+            g.dir.join("llm.json").display()
+        );
+    }
 
     let sources = find_gleam_files(&root)?;
     if sources.is_empty() {
@@ -313,36 +351,36 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Project skills: inline fragments plus files relative to the project root.
-    let mut skills: Vec<Skill> = llm_config
-        .skills
-        .iter()
-        .flatten()
-        .map(|(name, content)| Skill {
+    // Skills: global `instructions` first, then project inline fragments and
+    // files relative to the project root.
+    let selection = llm_config::Selection {
+        provider: llm_config.as_ref().map(|l| l.provider.clone()),
+        model: llm_config.as_ref().map(|l| l.model.clone()),
+        base_url: llm_config.as_ref().and_then(|l| l.base_url.clone()),
+        api_key_env: llm_config.as_ref().and_then(|l| l.api_key_env.clone()),
+        timeout_seconds: llm_config.as_ref().and_then(|l| l.timeout_seconds),
+    };
+    let (options, mut skills) = llm_config::resolve_options(global.as_ref(), &selection)?;
+    if let Some(llm) = &llm_config {
+        skills.extend(llm.skills.iter().flatten().map(|(name, content)| Skill {
             name: name.clone(),
             content: content.clone(),
-        })
-        .collect();
-    for file in llm_config.skill_files.iter().flatten() {
-        let path = root.join(file);
-        let content =
-            fs::read_to_string(&path).with_context(|| format!("read skill file {path}"))?;
-        skills.push(Skill {
-            name: file.clone(),
-            content,
-        });
+        }));
+        for file in llm.skill_files.iter().flatten() {
+            let path = root.join(file);
+            let content =
+                fs::read_to_string(&path).with_context(|| format!("read skill file {path}"))?;
+            skills.push(Skill {
+                name: file.clone(),
+                content,
+            });
+        }
     }
 
-    let options = LlmOptions {
-        provider: llm_config.provider.clone(),
-        model: llm_config.model.clone(),
-        base_url: llm_config.base_url.clone(),
-        api_key_env: llm_config.api_key_env.clone(),
-        timeout_seconds: llm_config.timeout_seconds,
-    };
     let responder = GenAiResponder::new(&options)?;
     let max_repair = llm_config
-        .max_retries
+        .as_ref()
+        .and_then(|l| l.max_retries)
         .unwrap_or(glust_llm::DEFAULT_MAX_REPAIR_ATTEMPTS);
 
     for (external_module, signatures) in &groups {
@@ -391,7 +429,11 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
 /// codegen), resolving imports across modules and against Glust's hand-written
 /// stdlib. When type analysis fails — e.g. features with no stdlib bridge yet —
 /// fall back to the untyped Milestone 1 pipeline, one module at a time.
-fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Transpiled> {
+fn transpile_package(
+    sources: &[Utf8PathBuf],
+    root: &Utf8PathBuf,
+    external_routing: &std::collections::HashMap<String, String>,
+) -> Result<Transpiled> {
     // Type-check the stdlib once; its interfaces make `gleam/list` etc.
     // importable by user code.
     let extra = glust_parser::infer_stdlib_interfaces()?;
@@ -402,7 +444,11 @@ fn transpile_package(sources: &[Utf8PathBuf], root: &Utf8PathBuf) -> Result<Tran
                 .into_iter()
                 .map(|(name, interface)| (name.to_string(), interface))
                 .collect();
-            let rust = glust_codegen::generate_typed_package_with(&modules, &extra)?;
+            let rust = glust_codegen::generate_typed_package_with_routing(
+                &modules,
+                &extra,
+                external_routing,
+            )?;
             Ok((rust, Some(modules)))
         }
         Err(infer_error) => {

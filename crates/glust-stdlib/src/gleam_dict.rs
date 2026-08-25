@@ -1,0 +1,112 @@
+//! Rust implementation of `gleam/dict`.
+//!
+//! Uses `Vec<(K, V)>` to maintain insertion order and match Gleam's semantics.
+
+pub type Dict<K, V> = Vec<(K, V)>;
+
+pub fn new<K, V>() -> Vec<(K, V)> {
+    Vec::new()
+}
+
+pub fn insert<K: PartialEq, V>(mut dict: Vec<(K, V)>, key: K, value: V) -> Vec<(K, V)> {
+    if let Some(pos) = dict.iter().position(|(k, _)| *k == key) {
+        dict[pos].1 = value;
+    } else {
+        dict.push((key, value));
+    }
+    dict
+}
+
+pub fn get<K: PartialEq, V: Clone>(dict: Vec<(K, V)>, key: &K) -> Result<V, ()> {
+    dict.into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .ok_or(())
+}
+
+pub fn keys<K: Clone, V>(dict: Vec<(K, V)>) -> Vec<K> {
+    dict.into_iter().map(|(k, _)| k).collect()
+}
+
+pub fn values<K, V: Clone>(dict: Vec<(K, V)>) -> Vec<V> {
+    dict.into_iter().map(|(_, v)| v).collect()
+}
+
+pub fn size<K, V>(dict: Vec<(K, V)>) -> i64 {
+    dict.len() as i64
+}
+
+pub fn to_list<K, V>(dict: Vec<(K, V)>) -> Vec<(K, V)> {
+    dict
+}
+
+pub fn from_list<K: PartialEq, V>(list: Vec<(K, V)>) -> Vec<(K, V)> {
+    let mut dict = Vec::new();
+    for (k, v) in list {
+        dict = insert(dict, k, v);
+    }
+    dict
+}
+
+pub fn has_key<K: PartialEq, V>(dict: Vec<(K, V)>, key: &K) -> bool {
+    dict.iter().any(|(k, _)| k == key)
+}
+
+pub fn delete<K: PartialEq, V>(mut dict: Vec<(K, V)>, key: &K) -> Vec<(K, V)> {
+    dict.retain(|(k, _)| k != key);
+    dict
+}
+
+pub fn merge<K: PartialEq, V>(mut base: Vec<(K, V)>, override_dict: Vec<(K, V)>) -> Vec<(K, V)> {
+    for (k, v) in override_dict {
+        if let Some(pos) = base.iter().position(|(bk, _)| *bk == k) {
+            base[pos].1 = v;
+        } else {
+            base.push((k, v));
+        }
+    }
+    base
+}
+
+pub fn fold<K, V, T>(dict: Vec<(K, V)>, initial: T, fun: impl Fn(T, &K, &V) -> T) -> T {
+    dict.iter().fold(initial, |acc, (k, v)| fun(acc, k, v))
+}
+
+pub fn map_values<K: Clone, V, U>(dict: Vec<(K, V)>, fun: impl Fn(&K, V) -> U) -> Vec<(K, U)> {
+    dict.into_iter()
+        .map(|(k, v)| {
+            let u = fun(&k, v);
+            (k, u)
+        })
+        .collect()
+}
+
+pub fn filter<K, V>(dict: Vec<(K, V)>, fun: impl Fn(&K, &V) -> bool) -> Vec<(K, V)> {
+    dict.into_iter().filter(|(k, v)| fun(k, v)).collect()
+}
+
+pub fn take<K: PartialEq, V>(mut dict: Vec<(K, V)>, keys: Vec<K>) -> Vec<(K, V)> {
+    dict.retain(|(k, _)| keys.contains(k));
+    dict
+}
+
+pub fn drop<K: PartialEq, V>(mut dict: Vec<(K, V)>, keys: Vec<K>) -> Vec<(K, V)> {
+    dict.retain(|(k, _)| !keys.contains(k));
+    dict
+}
+
+pub fn flip<K: PartialEq + Clone, V: PartialEq + Clone>(dict: Vec<(K, V)>) -> Vec<(V, K)> {
+    dict.into_iter().map(|(k, v)| (v, k)).collect()
+}
+
+pub fn any<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(&K, &V) -> bool) -> bool {
+    dict.iter().any(|(k, v)| predicate(k, v))
+}
+
+pub fn all<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(&K, &V) -> bool) -> bool {
+    dict.iter().all(|(k, v)| predicate(k, v))
+}
+
+pub fn singleton<K, V>(key: K, value: V) -> Vec<(K, V)> {
+    vec![(key, value)]
+}

@@ -1,6 +1,9 @@
 //! Rust implementation of `gleam/result`.
 
-pub fn map<T, U, E>(result: Result<T, E>, fun: impl Fn(T) -> U) -> Result<U, E> {
+pub fn map<T, U>(
+    result: Result<T, Box<dyn std::any::Any>>,
+    fun: impl Fn(T) -> U,
+) -> Result<U, Box<dyn std::any::Any>> {
     result.map(fun)
 }
 
@@ -8,42 +11,54 @@ pub fn map_error<T, E, F>(result: Result<T, E>, fun: impl Fn(E) -> F) -> Result<
     result.map_err(fun)
 }
 
-pub fn then<T, U, E>(result: Result<T, E>, fun: impl Fn(T) -> Result<U, E>) -> Result<U, E> {
+pub fn then<T, U>(
+    result: Result<T, Box<dyn std::any::Any>>,
+    fun: impl Fn(T) -> Result<U, Box<dyn std::any::Any>>,
+) -> Result<U, Box<dyn std::any::Any>> {
     result.and_then(fun)
 }
 
-pub fn unwrap<T, E>(result: Result<T, E>, default: T) -> T {
+pub fn unwrap<T: Default>(result: Result<T, Box<dyn std::any::Any>>, default: T) -> T {
     result.unwrap_or(default)
 }
 
-pub fn unwrap_or<T, E>(result: Result<T, E>, default: T) -> T {
+pub fn unwrap_or<T>(result: Result<T, Box<dyn std::any::Any>>, default: T) -> T {
     result.unwrap_or(default)
 }
 
-pub fn or<T, E>(first: Result<T, E>, second: Result<T, E>) -> Result<T, E> {
+pub fn or<T>(
+    first: Result<T, Box<dyn std::any::Any>>,
+    second: Result<T, Box<dyn std::any::Any>>,
+) -> Result<T, Box<dyn std::any::Any>> {
     first.or(second)
 }
 
-pub fn and<T, U, E>(first: Result<T, E>, second: Result<U, E>) -> Result<U, E> {
+pub fn and<T, U>(
+    first: Result<T, Box<dyn std::any::Any>>,
+    second: Result<U, Box<dyn std::any::Any>>,
+) -> Result<U, Box<dyn std::any::Any>> {
     first.and(second)
 }
 
-pub fn is_ok<T, E>(result: Result<T, E>) -> bool {
+pub fn is_ok<T>(result: Result<T, Box<dyn std::any::Any>>) -> bool {
     result.is_ok()
 }
 
-pub fn is_error<T, E>(result: Result<T, E>) -> bool {
+pub fn is_error<T>(result: Result<T, Box<dyn std::any::Any>>) -> bool {
     result.is_err()
 }
 
-pub fn replace<T, U, E>(result: Result<T, E>, value: U) -> Result<U, E> {
+pub fn replace<T, U>(
+    result: Result<T, Box<dyn std::any::Any>>,
+    value: U,
+) -> Result<U, Box<dyn std::any::Any>> {
     result.map(|_| value)
 }
 
-pub fn map2<A, B, C, E>(
-    first: Result<A, E>,
-    second: Result<B, E>,
+pub fn map2<A, B, C>(
+    first: Result<A, Box<dyn std::any::Any>>,
+    second: Result<B, Box<dyn std::any::Any>>,
     fun: impl Fn(A, B) -> C,
-) -> Result<C, E> {
+) -> Result<C, Box<dyn std::any::Any>> {
     first.and_then(|a| second.map(|b| fun(a, b)))
 }

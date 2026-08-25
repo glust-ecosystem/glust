@@ -241,7 +241,7 @@ impl Context {
                     ("Result", "gleam") => WasmValueType::ResultRef,
                     ("Option", "gleam") | ("Option", "gleam/option") => WasmValueType::OptionRef,
                     ("BitArray", "gleam") => WasmValueType::BytesRef,
-                    (name, module) if module == "gleam" => {
+                    (name, "gleam") => {
                         // Other gleam types - treat as opaque refs
                         WasmValueType::OpaqueRef(name.to_string())
                     }
