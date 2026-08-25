@@ -10,6 +10,7 @@
 //! responses; [`GenAiResponder`] is the production implementation on top of
 //! the `genai` crate.
 
+pub mod config;
 mod harness;
 mod parse;
 mod prompt;
@@ -32,7 +33,8 @@ pub use prompt::{repair_prompt, system_prompt, user_prompt, with_skills, Binding
 /// How many `cargo check`-driven repair rounds to allow per binding group.
 pub const DEFAULT_MAX_REPAIR_ATTEMPTS: u32 = 2;
 
-/// Connection settings for the production responder; mirrors `[ffi.llm]`.
+/// Connection settings for the production responder; assembled from the
+/// global `llm.json` plus per-project `[ffi.llm]` overrides (see `config`).
 #[derive(Debug, Clone)]
 pub struct LlmOptions {
     /// A `genai` adapter name: `minimax`, `openai`, `anthropic`, `gemini`,
@@ -42,9 +44,11 @@ pub struct LlmOptions {
     pub model: String,
     /// Override the API endpoint (e.g. MiniMax China: `https://api.minimaxi.com/anthropic/v1/`).
     pub base_url: Option<String>,
-    /// Environment variable holding the API key. Defaults to the provider's
-    /// own convention (`MINIMAX_API_KEY`, `OPENAI_API_KEY`, ...).
-    pub api_key_env: Option<String>,
+    /// Inline API key (file-based injection). Wins over `api_key_envs`.
+    pub api_key: Option<String>,
+    /// Environment variables holding the API key, tried in order. Empty =
+    /// use the provider's own convention (`MINIMAX_API_KEY`, ...).
+    pub api_key_envs: Vec<String>,
     /// Request timeout in seconds.
     pub timeout_seconds: Option<u64>,
 }
@@ -55,7 +59,8 @@ impl Default for LlmOptions {
             provider: "minimax".to_string(),
             model: "MiniMax-M3".to_string(),
             base_url: None,
-            api_key_env: None,
+            api_key: None,
+            api_key_envs: Vec::new(),
             timeout_seconds: None,
         }
     }
@@ -84,17 +89,40 @@ impl GenAiResponder {
             )
         })?;
 
+        // Fail fast on a configured env chain with no key present, so the
+        // user sees which variables we tried instead of a provider 401.
+        if options.api_key.is_none()
+            && !options.api_key_envs.is_empty()
+            && options
+                .api_key_envs
+                .iter()
+                .all(|env| std::env::var(env).is_err())
+        {
+            bail!(
+                "none of the API key environment variables are set (tried: {})",
+                options.api_key_envs.join(", ")
+            );
+        }
+
         let mut builder = Client::builder();
-        if options.base_url.is_some() || options.api_key_env.is_some() {
+        let needs_resolver = options.base_url.is_some()
+            || options.api_key.is_some()
+            || !options.api_key_envs.is_empty();
+        if needs_resolver {
             let base_url = options.base_url.clone();
-            let api_key_env = options.api_key_env.clone();
+            let api_key = options.api_key.clone();
+            let api_key_envs = options.api_key_envs.clone();
             let resolver =
                 ServiceTargetResolver::from_resolver_fn(move |mut target: ServiceTarget| {
                     if let Some(url) = &base_url {
                         target.endpoint = Endpoint::from_owned(url.clone());
                     }
-                    if let Some(env) = &api_key_env {
-                        target.auth = AuthData::from_env(env.clone());
+                    // Inline key wins; otherwise the first env var that is set.
+                    if let Some(key) = &api_key {
+                        target.auth = AuthData::from_single(key.clone());
+                    } else if let Some(env) = api_key_envs.iter().find(|e| std::env::var(e).is_ok())
+                    {
+                        target.auth = AuthData::from_single(std::env::var(env).unwrap_or_default());
                     }
                     // Force the adapter even when the model name's prefix
                     // heuristic would pick a different one.

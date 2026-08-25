@@ -86,16 +86,20 @@ fn write_scratch_crate(
 
     let mut lib = format!("#![allow(dead_code)]\n\npub mod {port_module};\n\n");
     for sig in signatures {
-        let args = sig
+        let params: Vec<(String, &str)> = sig
             .args
+            .iter()
+            .enumerate()
+            .map(|(i, (name, ty))| (sanitize_param_name(name, i), ty.as_str()))
+            .collect();
+        let args = params
             .iter()
             .map(|(name, ty)| format!("{name}: {ty}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let call_args = sig
-            .args
+        let call_args = params
             .iter()
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         lib.push_str(&format!(
@@ -110,4 +114,53 @@ fn write_scratch_crate(
         module_source,
     )?;
     Ok(())
+}
+
+/// A parameter name usable in generated Rust: Gleam discards (`_`), empty
+/// strings, Rust keywords, and non-identifier junk become `arg{index}`.
+fn sanitize_param_name(name: &str, index: usize) -> String {
+    const KEYWORDS: [&str; 54] = [
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true",
+        "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final",
+        "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen", "raw",
+        "safe", "union",
+    ];
+    let valid = !name.is_empty()
+        && name != "_"
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && !KEYWORDS.contains(&name);
+    if valid {
+        name.to_string()
+    } else {
+        format!("arg{index}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_param_name;
+
+    #[test]
+    fn keeps_valid_names() {
+        assert_eq!(sanitize_param_name("data", 0), "data");
+        assert_eq!(sanitize_param_name("_private", 1), "_private");
+        assert_eq!(sanitize_param_name("a1_b2", 2), "a1_b2");
+    }
+
+    #[test]
+    fn synthesizes_invalid_names() {
+        assert_eq!(sanitize_param_name("_", 0), "arg0");
+        assert_eq!(sanitize_param_name("", 3), "arg3");
+        assert_eq!(sanitize_param_name("type", 0), "arg0");
+        assert_eq!(sanitize_param_name("fn", 1), "arg1");
+        assert_eq!(sanitize_param_name("1st", 2), "arg2");
+        assert_eq!(sanitize_param_name("with space", 4), "arg4");
+        assert_eq!(sanitize_param_name("with-dash", 5), "arg5");
+    }
 }

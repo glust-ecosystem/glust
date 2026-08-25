@@ -54,9 +54,12 @@ Respond with ONLY a JSON object - no markdown fences, no commentary:
   "crates": [{"name": "<crate>", "version": "<cargo version requirement>", "features": ["..."]}],
   "functions": [{"name": "<function name>", "code": "pub fn ..."}]
 }
-The "code" strings hold complete Rust items (functions, helper structs, use
-statements are not allowed at top level of code strings - inline them with
-fully qualified paths)."#
+Each "code" string holds ONE complete Rust item (usually a pub fn). Do not put
+use statements at module top level. IMPORTANT: trait methods (e.g.
+sha2::Digest::new/update/finalize, rand RngCore::fill_bytes, std::io Read/Write)
+only resolve when their trait is in scope - fully qualified paths are NOT
+enough. Import traits inside each function body:
+  "code": "pub fn sha256(data: Vec<u8>) -> Vec<u8> { use sha2::Digest; let mut h = sha2::Sha256::new(); h.update(data); h.finalize().to_vec() }""#
         .to_string()
 }
 
