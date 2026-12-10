@@ -452,8 +452,16 @@ fn emit_statements(
                 let mut renderer = PatternRender::new(ctx);
                 let pattern = renderer.render(&assignment.pattern)?;
                 let value = expr_to_rust(&assignment.value, generics, ctx)?;
-                let sep = if i == last { "" } else { ";" };
-                out.push_line(format!("let {pattern} = {value}{sep}"));
+                if i == last {
+                    // A `let` that ends a block evaluates to its value.
+                    out.push_line("{");
+                    out.push_line(format!("let __value = {value};"));
+                    out.push_line(format!("let {pattern} = __value.clone();"));
+                    out.push_line("__value");
+                    out.push_line("}");
+                } else {
+                    out.push_line(format!("let {pattern} = {value};"));
+                }
             }
             Statement::Use(use_) => {
                 // In the typed AST `use` is already desugared into a call whose
@@ -514,7 +522,7 @@ fn emit_assert(
     // borrowed subject; its bindings are then references.
     let mut borrowed = Vec::new();
     collect_list_bindings(&assignment.pattern, &mut borrowed);
-    let borrow_subject = !borrowed.is_empty();
+    let borrow_subject = !borrowed.is_empty() || is_list_pattern(&assignment.pattern);
     for name in &borrowed {
         ctx.borrowed_bindings.borrow_mut().insert(name.clone());
     }
@@ -526,9 +534,24 @@ fn emit_assert(
         None => String::new(),
     };
 
+    // As the last statement, `let assert` evaluates to the asserted value
+    // (Gleam's `let` returns its value). Keep the value, check a clone.
+    let tail = rest.is_empty();
+    let (value, subject) = if tail {
+        out.push_line("{");
+        out.push_line(format!("let __asserted = {value};"));
+        ("__asserted.clone()".to_string(), "__asserted".to_string())
+    } else {
+        (value, String::new())
+    };
+
     // Irrefutable patterns are plain `let` bindings.
     if pattern_is_irrefutable(&assignment.pattern) {
         out.push_line(format!("let {pattern} = {value};"));
+        if tail {
+            out.push_line(subject);
+            out.push_line("}");
+        }
         for name in &borrowed {
             ctx.borrowed_bindings.borrow_mut().remove(name);
         }
@@ -558,6 +581,10 @@ fn emit_assert(
         out.push_line(format!("_ => panic!(\"{panic_message}\"),"));
     }
     out.push_line("}");
+    if tail {
+        out.push_line(subject);
+        out.push_line("}");
+    }
 
     for name in &borrowed {
         ctx.borrowed_bindings.borrow_mut().remove(name);
@@ -798,7 +825,11 @@ fn expr_to_rust(
             None => Ok("todo!()".to_string()),
         },
         TypedExpr::Panic { message, .. } => match message {
-            Some(message) => Ok(format!("panic!({})", expr_to_rust(message, generics, ctx)?)),
+            // `panic!` takes a format string; a Gleam message is a value.
+            Some(message) => Ok(format!(
+                "panic!(\"{{}}\", {})",
+                expr_to_rust(message, generics, ctx)?
+            )),
             None => Ok("panic!()".to_string()),
         },
         TypedExpr::Echo {
@@ -1524,6 +1555,16 @@ fn collect_list_subject_bindings(pattern: &Pattern<Arc<Type>>, out: &mut Vec<Str
 /// Collect every variable bound anywhere inside a `Pattern::List` subtree.
 /// Such variables are matched against a borrowed subject (`match &vec`), so
 /// they are Rust references at runtime.
+/// Whether a pattern is a list pattern (possibly behind `as`), which matches a
+/// `Vec` only through `as_slice()`.
+fn is_list_pattern(pattern: &Pattern<Arc<Type>>) -> bool {
+    match pattern {
+        Pattern::List { .. } => true,
+        Pattern::Assign { pattern, .. } => is_list_pattern(pattern),
+        _ => false,
+    }
+}
+
 fn collect_list_bindings(pattern: &Pattern<Arc<Type>>, out: &mut Vec<String>) {
     match pattern {
         Pattern::List { elements, tail, .. } => {

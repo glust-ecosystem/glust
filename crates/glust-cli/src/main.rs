@@ -34,6 +34,13 @@ enum Commands {
         #[arg(long)]
         release: bool,
     },
+    /// Build the package with its tests and run every public, zero-argument
+    /// `*_test` function under `test/`; exits non-zero if any test fails
+    Test {
+        /// Path to the project directory (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
     /// FFI helpers
     Ffi {
         #[command(subcommand)]
@@ -75,7 +82,11 @@ fn main() -> Result<()> {
         }
         Commands::Build { path, release } => {
             let root = path.unwrap_or_else(|| PathBuf::from("."));
-            build_package(&root, release)
+            build_package(&root, Mode::Build { release })
+        }
+        Commands::Test { path } => {
+            let root = path.unwrap_or_else(|| PathBuf::from("."));
+            build_package(&root, Mode::Test)
         }
         Commands::Ffi { command } => match command {
             FfiCommands::Resolve { path, dry_run } => {
@@ -86,8 +97,19 @@ fn main() -> Result<()> {
     }
 }
 
+/// What `build_package` does once the Cargo project is generated.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Check (debug) or build (release) the package.
+    Build { release: bool },
+    /// Generate a test-runner entrypoint, build it and run it; the process
+    /// exits with the runner's status.
+    Test,
+}
+
 /// Transpile every `.gleam` file under `root` into a Cargo project and build it.
-fn build_package(root: &Path, release: bool) -> Result<()> {
+fn build_package(root: &Path, mode: Mode) -> Result<()> {
+    let release = matches!(mode, Mode::Build { release: true });
     let root = Utf8PathBuf::from_path_buf(root.to_path_buf())
         .map_err(|_| anyhow::anyhow!("project path is not valid UTF-8"))?;
     if !root.is_dir() {
@@ -236,6 +258,25 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
         }
     }
     fs::write(src_dir.join("lib.rs"), lib).context("write lib.rs")?;
+
+    if let Mode::Test = mode {
+        let Some(typed) = &typed else {
+            bail!("`glust test` needs type analysis, which failed for this package");
+        };
+        let tests = collect_tests(typed, &sources, &root);
+        if tests.is_empty() {
+            bail!("no tests found: add `pub fn name_test()` functions to `.gleam` files under {root}/test");
+        }
+        info!("found {} test(s)", tests.len());
+        fs::write(src_dir.join("main.rs"), test_runner(&name, &tests))
+            .context("write test runner")?;
+        let status = std::process::Command::new("cargo")
+            .args(["run", "--quiet"])
+            .current_dir(build_dir.as_std_path())
+            .status()
+            .context("failed to run cargo")?;
+        std::process::exit(status.code().unwrap_or(101));
+    }
 
     // If the package defines a `main` function, emit a thin binary crate root
     // so the result is a runnable executable (`cargo run`).
@@ -504,6 +545,105 @@ fn glust_stdlib_sources() -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+/// `(rust module, gleam module, function, generic return)` for every public,
+/// zero-argument function whose name ends in `_test`, in modules under
+/// `root/test/`. A test whose return type is a bare type variable (e.g. it
+/// only panics) is called with that type fixed to `()`.
+fn collect_tests(
+    typed: &[(String, TypedModule)],
+    sources: &[Utf8PathBuf],
+    root: &Utf8PathBuf,
+) -> Vec<(String, String, String, bool)> {
+    let test_dir = root.join("test");
+    let test_modules: Vec<String> = sources
+        .iter()
+        .filter(|path| path.starts_with(&test_dir))
+        .map(|path| glust_parser::gleam_module_name(path, root))
+        .collect();
+    let mut tests = Vec::new();
+    for (module, typed_module) in typed {
+        if !test_modules.contains(module) {
+            continue;
+        }
+        for function in &typed_module.definitions.functions {
+            let Some((_, name)) = &function.name else {
+                continue;
+            };
+            let public = matches!(function.publicity, gleam_core::ast::Publicity::Public);
+            if public && function.arguments.is_empty() && name.ends_with("_test") {
+                tests.push((
+                    rust_module_name(module),
+                    module.clone(),
+                    name.to_string(),
+                    is_type_variable(&function.return_type),
+                ));
+            }
+        }
+    }
+    tests.sort();
+    tests
+}
+
+/// Whether a type is an unresolved type variable (`fn() -> a`).
+fn is_type_variable(type_: &gleam_core::type_::Type) -> bool {
+    use gleam_core::type_::{Type, TypeVar};
+    match type_ {
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => is_type_variable(type_),
+            TypeVar::Generic { .. } | TypeVar::Unbound { .. } => true,
+        },
+        _ => false,
+    }
+}
+
+/// A `main.rs` that runs each test, catching panics (failed `let assert`,
+/// `panic`, `todo`), prints one line per test and a summary, and exits 1 when
+/// any test failed.
+fn test_runner(crate_name: &str, tests: &[(String, String, String, bool)]) -> String {
+    let mut table = String::new();
+    for (rust_module, gleam_module, function, generic) in tests {
+        let binding = if *generic { "let _: ()" } else { "let _" };
+        table.push_str(&format!(
+            "        (\"{gleam_module}.{function}\", || {{ {binding} = {crate_name}::{rust_module}::{function}(); }}),\n"
+        ));
+    }
+    format!(
+        r#"fn main() {{
+    // Same large stack as `glust build`: Gleam loops by recursion.
+    let runner = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(run)
+        .expect("spawn test thread");
+    std::process::exit(runner.join().unwrap_or(101));
+}}
+
+fn run() -> i32 {{
+    let tests: Vec<(&str, fn())> = vec![
+{table}    ];
+    // Report failures ourselves, one line each.
+    std::panic::set_hook(Box::new(|_| {{}}));
+    let mut failed = 0;
+    for (name, test) in &tests {{
+        match std::panic::catch_unwind(*test) {{
+            Ok(()) => println!("ok   {{name}}"),
+            Err(payload) => {{
+                failed += 1;
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                println!("FAIL {{name}}: {{message}}");
+            }}
+        }}
+    }}
+    println!("{{}} passed, {{}} failed", tests.len() - failed, failed);
+    if failed > 0 {{ 1 }} else {{ 0 }}
+}}
+"#
+    )
+}
+
 /// Recursively collect `.gleam` files under `root`, skipping hidden/build dirs.
 fn find_gleam_files(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
     let mut sources = Vec::new();
@@ -544,6 +684,7 @@ fn module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
     // A project's source lives under `src/`; the module name is relative to it.
     let relative = relative
         .strip_prefix("src/")
+        .or_else(|| relative.strip_prefix("test/"))
         .unwrap_or(relative)
         .strip_suffix(".gleam")
         .unwrap_or(relative);

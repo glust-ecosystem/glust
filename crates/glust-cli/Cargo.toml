@@ -15,7 +15,10 @@ clap.workspace = true
 glust-codegen = { path = "../glust-codegen" }
 glust-llm = { path = "../glust-llm" }
 glust-parser = { path = "../glust-parser" }
+gleam-core.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+[dev-dependencies]
+tempfile = "3"

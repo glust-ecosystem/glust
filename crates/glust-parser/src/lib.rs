@@ -39,8 +39,9 @@ pub fn parse_file(path: &Utf8PathBuf) -> Result<Parsed> {
 
 /// The Gleam module name for a file, e.g. `src/my/mod.gleam` → `my/mod`.
 ///
-/// This is the path relative to the package root's `src/` directory, which is
-/// also how imports refer to modules (`import my/mod`).
+/// This is the path relative to the package root's `src/` (or, for tests,
+/// `test/`) directory, which is also how imports refer to modules
+/// (`import my/mod`).
 pub fn gleam_module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
     let relative = path
         .strip_prefix(root)
@@ -48,6 +49,7 @@ pub fn gleam_module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
         .as_str();
     relative
         .strip_prefix("src/")
+        .or_else(|| relative.strip_prefix("test/"))
         .unwrap_or(relative)
         .strip_suffix(".gleam")
         .unwrap_or(relative)
