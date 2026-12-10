@@ -638,6 +638,8 @@ fn expr_to_rust(
                 } else {
                     Ok(format!("{name}.clone()"))
                 }
+            } else if let Some(path) = imported_record_path(name, constructor, ctx) {
+                Ok(path)
             } else {
                 Ok(var_to_rust(name, ctx))
             }
@@ -2406,4 +2408,26 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
     }
     out.push_str("__bits }");
     out
+}
+
+/// The Rust path of a record constructor used by its bare name, such as
+/// `Null` after `import glust_json.{Null}`. Local constructors and the
+/// prelude's are left to `var_to_rust`.
+fn imported_record_path(
+    name: &str,
+    constructor: &gleam_core::type_::ValueConstructor,
+    ctx: &Context,
+) -> Option<String> {
+    use gleam_core::type_::ValueConstructorVariant;
+    let ValueConstructorVariant::Record { module, .. } = &constructor.variant else {
+        return None;
+    };
+    if module.as_str() == ctx.current_module || prelude_constructor(name).is_some() {
+        return None;
+    }
+    let result_type = match constructor.type_.as_ref() {
+        Type::Fn { return_, .. } => return_.clone(),
+        _ => constructor.type_.clone(),
+    };
+    record_info(name, &result_type, ctx).map(|info| info.path)
 }
