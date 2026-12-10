@@ -15,12 +15,12 @@ pub fn insert<K: PartialEq>(mut set: Vec<K>, member: K) -> Vec<K> {
     set
 }
 
-pub fn contains<K: PartialEq>(set: Vec<K>, member: &K) -> bool {
-    set.contains(member)
+pub fn contains<K: PartialEq>(set: Vec<K>, member: K) -> bool {
+    set.contains(&member)
 }
 
-pub fn delete<K: PartialEq>(mut set: Vec<K>, member: &K) -> Vec<K> {
-    set.retain(|e| e != member);
+pub fn delete<K: PartialEq>(mut set: Vec<K>, member: K) -> Vec<K> {
+    set.retain(|e| *e != member);
     set
 }
 
@@ -40,16 +40,16 @@ pub fn size<K>(set: Vec<K>) -> i64 {
     set.len() as i64
 }
 
-pub fn fold<K, T>(set: Vec<K>, initial: T, fun: impl Fn(T, &K) -> T) -> T {
-    set.iter().fold(initial, |acc, k| fun(acc, k))
+pub fn fold<K, T>(set: Vec<K>, initial: T, fun: impl Fn(T, K) -> T) -> T {
+    set.into_iter().fold(initial, |acc, k| fun(acc, k))
 }
 
-pub fn any<K>(set: Vec<K>, predicate: impl Fn(&K) -> bool) -> bool {
-    set.iter().any(predicate)
+pub fn any<K>(set: Vec<K>, predicate: impl Fn(K) -> bool) -> bool {
+    set.into_iter().any(predicate)
 }
 
-pub fn all<K>(set: Vec<K>, predicate: impl Fn(&K) -> bool) -> bool {
-    set.iter().all(predicate)
+pub fn all<K>(set: Vec<K>, predicate: impl Fn(K) -> bool) -> bool {
+    set.into_iter().all(predicate)
 }
 
 pub fn map<K: PartialEq + Clone, U: PartialEq + Clone>(
@@ -59,8 +59,8 @@ pub fn map<K: PartialEq + Clone, U: PartialEq + Clone>(
     set.into_iter().map(fun).collect()
 }
 
-pub fn filter<K: PartialEq + Clone>(set: Vec<K>, predicate: impl Fn(&K) -> bool) -> Vec<K> {
-    set.into_iter().filter(|e| predicate(e)).collect()
+pub fn filter<K: PartialEq + Clone>(set: Vec<K>, predicate: impl Fn(K) -> bool) -> Vec<K> {
+    set.into_iter().filter(|e| predicate(e.clone())).collect()
 }
 
 pub fn take<K: PartialEq + Clone>(set: Vec<K>, members: Vec<K>) -> Vec<K> {

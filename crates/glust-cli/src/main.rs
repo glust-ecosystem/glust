@@ -244,7 +244,12 @@ fn build_package(root: &Path, release: bool) -> Result<()> {
         .find(|(module, _)| matches!(module.as_str(), "crate_main" | "crate_lib"))
         .map(|(module, _)| module.clone());
     if let Some(main_module) = main_module {
-        let entry = format!("fn main() {{\n    {name}::{main_module}::main()\n}}\n");
+        // Gleam loops by recursion, and the generated Rust has no tail-call
+        // elimination, so `main` runs on a thread with a large stack (address
+        // space is reserved, not committed, until used).
+        let entry = format!(
+            "fn main() {{\n    let child = std::thread::Builder::new()\n        .stack_size(1 << 30)\n        .spawn(|| {{ {name}::{main_module}::main(); }})\n        .expect(\"spawn main thread\");\n    if child.join().is_err() {{\n        std::process::exit(101);\n    }}\n}}\n"
+        );
         fs::write(src_dir.join("main.rs"), entry).context("write binary entrypoint")?;
     }
 
@@ -454,7 +459,7 @@ fn transpile_package(
         Err(infer_error) => {
             info!(
                 "type analysis unavailable ({}); using untyped Milestone 1 codegen",
-                infer_error.to_string().lines().next().unwrap_or_default()
+                infer_error.to_string()
             );
             let rust = sources
                 .iter()

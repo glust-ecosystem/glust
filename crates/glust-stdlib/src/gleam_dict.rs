@@ -17,9 +17,9 @@ pub fn insert<K: PartialEq, V>(mut dict: Vec<(K, V)>, key: K, value: V) -> Vec<(
     dict
 }
 
-pub fn get<K: PartialEq, V: Clone>(dict: Vec<(K, V)>, key: &K) -> Result<V, ()> {
+pub fn get<K: PartialEq, V: Clone>(dict: Vec<(K, V)>, key: K) -> Result<V, ()> {
     dict.into_iter()
-        .find(|(k, _)| k == key)
+        .find(|(k, _)| *k == key)
         .map(|(_, v)| v)
         .ok_or(())
 }
@@ -48,12 +48,12 @@ pub fn from_list<K: PartialEq, V>(list: Vec<(K, V)>) -> Vec<(K, V)> {
     dict
 }
 
-pub fn has_key<K: PartialEq, V>(dict: Vec<(K, V)>, key: &K) -> bool {
-    dict.iter().any(|(k, _)| k == key)
+pub fn has_key<K: PartialEq, V>(dict: Vec<(K, V)>, key: K) -> bool {
+    dict.iter().any(|(k, _)| *k == key)
 }
 
-pub fn delete<K: PartialEq, V>(mut dict: Vec<(K, V)>, key: &K) -> Vec<(K, V)> {
-    dict.retain(|(k, _)| k != key);
+pub fn delete<K: PartialEq, V>(mut dict: Vec<(K, V)>, key: K) -> Vec<(K, V)> {
+    dict.retain(|(k, _)| *k != key);
     dict
 }
 
@@ -68,21 +68,21 @@ pub fn merge<K: PartialEq, V>(mut base: Vec<(K, V)>, override_dict: Vec<(K, V)>)
     base
 }
 
-pub fn fold<K, V, T>(dict: Vec<(K, V)>, initial: T, fun: impl Fn(T, &K, &V) -> T) -> T {
-    dict.iter().fold(initial, |acc, (k, v)| fun(acc, k, v))
+pub fn fold<K, V, T>(dict: Vec<(K, V)>, initial: T, fun: impl Fn(T, K, V) -> T) -> T {
+    dict.into_iter().fold(initial, |acc, (k, v)| fun(acc, k, v))
 }
 
-pub fn map_values<K: Clone, V, U>(dict: Vec<(K, V)>, fun: impl Fn(&K, V) -> U) -> Vec<(K, U)> {
+pub fn map_values<K: Clone, V, U>(dict: Vec<(K, V)>, fun: impl Fn(K, V) -> U) -> Vec<(K, U)> {
     dict.into_iter()
         .map(|(k, v)| {
-            let u = fun(&k, v);
+            let u = fun(k.clone(), v);
             (k, u)
         })
         .collect()
 }
 
-pub fn filter<K, V>(dict: Vec<(K, V)>, fun: impl Fn(&K, &V) -> bool) -> Vec<(K, V)> {
-    dict.into_iter().filter(|(k, v)| fun(k, v)).collect()
+pub fn filter<K: Clone, V: Clone>(dict: Vec<(K, V)>, fun: impl Fn(K, V) -> bool) -> Vec<(K, V)> {
+    dict.into_iter().filter(|(k, v)| fun(k.clone(), v.clone())).collect()
 }
 
 pub fn take<K: PartialEq, V>(mut dict: Vec<(K, V)>, keys: Vec<K>) -> Vec<(K, V)> {
@@ -99,12 +99,12 @@ pub fn flip<K: PartialEq + Clone, V: PartialEq + Clone>(dict: Vec<(K, V)>) -> Ve
     dict.into_iter().map(|(k, v)| (v, k)).collect()
 }
 
-pub fn any<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(&K, &V) -> bool) -> bool {
-    dict.iter().any(|(k, v)| predicate(k, v))
+pub fn any<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(K, V) -> bool) -> bool {
+    dict.into_iter().any(|(k, v)| predicate(k, v))
 }
 
-pub fn all<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(&K, &V) -> bool) -> bool {
-    dict.iter().all(|(k, v)| predicate(k, v))
+pub fn all<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(K, V) -> bool) -> bool {
+    dict.into_iter().all(|(k, v)| predicate(k, v))
 }
 
 pub fn singleton<K, V>(key: K, value: V) -> Vec<(K, V)> {

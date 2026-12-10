@@ -171,6 +171,25 @@ fn generate_custom_type(
 
     // `type User { User(id: Int, name: String) }` → a Rust struct.
     if let [constructor] = ty.constructors.as_slice() {
+        // `type Pair { Pair(Int, String) }` (no labels) → a tuple struct.
+        if !constructor.arguments.is_empty()
+            && constructor.arguments.iter().all(|arg| arg.label.is_none())
+        {
+            let fields = constructor
+                .arguments
+                .iter()
+                .map(|arg| {
+                    rust_type_params(&arg.type_, &params, current_module, ctx)
+                        .map(|ty| format!("{field_publicity}{ty}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            out.push_line(format!(
+                "{publicity}struct {}{generic}({});",
+                ty.name,
+                fields.join(", ")
+            ));
+            return Ok(());
+        }
         if !constructor.arguments.is_empty() {
             out.push_line(format!("{publicity}struct {}{generic} {{", ty.name));
             {
@@ -205,6 +224,20 @@ fn generate_custom_type(
         for constructor in &ty.constructors {
             if constructor.arguments.is_empty() {
                 out.push_line(format!("{},", constructor.name));
+                continue;
+            }
+            // Fully labelled variants become struct variants, so labelled
+            // construction and patterns (`Note(weight: w)`) map one to one.
+            if constructor.arguments.iter().all(|arg| arg.label.is_some()) {
+                let fields = constructor
+                    .arguments
+                    .iter()
+                    .map(|arg| {
+                        let (label, ty) = labelled_arg_type(arg, &params, current_module, ctx)?;
+                        Ok(format!("{label}: {ty}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                out.push_line(format!("{} {{ {} }},", constructor.name, fields.join(", ")));
                 continue;
             }
             let fields = constructor
@@ -251,7 +284,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     let name = function
         .name
         .as_ref()
-        .map(|(_, n)| n.to_string())
+        .map(|(_, n)| crate::rust_ident(n))
         .unwrap_or_default();
 
     // Generic type variables are renamed `T`, `U`, ... in order of first
@@ -270,7 +303,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     let generic_decl = if generic_names.is_empty() {
         String::new()
     } else {
-        format!("<{}>", generic_names.join(", "))
+        format!("<{}>", generic_names.iter().map(|g| format!("{g}: Clone + std::fmt::Debug")).collect::<Vec<_>>().join(", "))
     };
 
     let args = function
@@ -279,7 +312,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         .map(|arg| {
             let name = arg
                 .get_variable_name()
-                .map(|n| n.to_string())
+                .map(|n| crate::rust_ident(n))
                 .unwrap_or_else(|| "_".to_string());
             let ty = rust_type(&arg.type_, &mut generics, true, &ctx.current_module, ctx)?;
             Ok((name, ty))
@@ -562,6 +595,10 @@ fn expr_to_rust(
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
                 if type_is_copy(&constructor.type_) {
                     Ok(format!("*({name})"))
+                } else if is_list_type(&constructor.type_) {
+                    // A list bound inside a slice pattern is `&[T]` (a tail) or
+                    // `&Vec<T>`; either way `to_vec` gives the owned list back.
+                    Ok(format!("{name}.to_vec()"))
                 } else {
                     Ok(format!("{name}.clone()"))
                 }
@@ -609,7 +646,7 @@ fn expr_to_rust(
                 .map(|arg| {
                     let name = arg
                         .get_variable_name()
-                        .map(|n| n.to_string())
+                        .map(|n| crate::rust_ident(n))
                         .unwrap_or_else(|| "_".to_string());
                     let ty = rust_type(&arg.type_, generics, false, &ctx.current_module, ctx)?;
                     Ok(format!("{name}: {ty}"))
@@ -685,7 +722,7 @@ fn expr_to_rust(
             if let Some(info) = record_info(label, type_, ctx) {
                 Ok(info.path)
             } else {
-                Ok(format!("{module_alias}::{label}"))
+                Ok(format!("{module_alias}::{}", crate::rust_ident(label)))
             }
         }
         TypedExpr::Tuple { elements, .. } => {
@@ -913,6 +950,16 @@ fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<Re
     if module.as_str() == ctx.current_module {
         return local_record_info(constructor_name, ctx);
     }
+    // `gleam/option.Option` is Rust's own `Option`, so `option.Some(x)` and
+    // `option.None` map to the prelude variants like the unqualified forms.
+    if module.as_str() == "gleam/option" && name.as_str() == "Option" {
+        let path = prelude_constructor(constructor_name)?;
+        let arity = usize::from(constructor_name == "Some");
+        return Some(RecordInfo {
+            path: path.to_string(),
+            fields: vec![None; arity],
+        });
+    }
     let interface = ctx.interfaces.get(module.as_str())?;
     let constructors = interface.types_value_constructors.get(name.as_str())?;
     let rust_module = rust_module_name(module);
@@ -970,6 +1017,15 @@ fn record_call_to_rust(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
+    // Constructors without field labels (tuple structs, unlabelled variants,
+    // `option.Some(x)`) are called positionally.
+    if info.fields.iter().all(|field| field.is_none()) {
+        let args = arguments
+            .iter()
+            .map(|arg| render_arg(arg, generics, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(format!("{}({})", info.path, args.join(", ")));
+    }
     let labelled = arguments.iter().any(|arg| arg.label.is_some());
     let named = if labelled {
         arguments
@@ -1082,7 +1138,7 @@ fn case_to_rust(
     let mut borrowed = Vec::new();
     if borrow_subject {
         for clause in clauses {
-            collect_list_bindings(&clause.pattern[0], &mut borrowed);
+            collect_list_subject_bindings(&clause.pattern[0], &mut borrowed);
         }
         for name in &borrowed {
             ctx.borrowed_bindings.borrow_mut().insert(name.clone());
@@ -1181,7 +1237,7 @@ fn case_multi_to_rust(
         .map(|(i, s)| {
             if is_list_type(&s.type_()) {
                 for clause in clauses {
-                    collect_list_bindings(&clause.pattern[i], &mut borrowed);
+                    collect_list_subject_bindings(&clause.pattern[i], &mut borrowed);
                 }
                 Ok(format!("{}.as_slice()", expr_to_rust(s, generics, ctx)?))
             } else {
@@ -1299,10 +1355,10 @@ impl<'a> PatternRender<'a> {
             }
             Pattern::Int { value, .. } => Ok(format!("{value}i64")),
             Pattern::Float { value, .. } => Ok(value.to_string()),
-            Pattern::Variable { name, .. } => Ok(name.to_string()),
+            Pattern::Variable { name, .. } => Ok(crate::rust_ident(name)),
             Pattern::Discard { .. } => Ok("_".to_string()),
             Pattern::Assign { name, pattern, .. } => {
-                Ok(format!("{name} @ {}", self.render(pattern)?))
+                Ok(format!("{} @ {}", crate::rust_ident(name), self.render(pattern)?))
             }
             Pattern::Tuple { elements, .. } => {
                 let items = elements
@@ -1316,14 +1372,18 @@ impl<'a> PatternRender<'a> {
                     .iter()
                     .map(|p| self.render(p))
                     .collect::<Result<Vec<_>>>()?;
-                let rest = match tail {
-                    Some(tail) => {
-                        let inner = self.render(&tail.pattern)?;
-                        format!(", ..{inner}")
+                // Gleam `[a, ..rest]` is the Rust slice pattern `[a, rest @ ..]`;
+                // a discarded tail (`[a, .._]`) is a bare `..`.
+                let mut items = items;
+                if let Some(tail) = tail {
+                    let inner = self.render(&tail.pattern)?;
+                    if inner.starts_with('_') {
+                        items.push("..".to_string());
+                    } else {
+                        items.push(format!("{inner} @ .."));
                     }
-                    None => String::new(),
-                };
-                Ok(format!("[{}]{rest}", items.join(", ")))
+                }
+                Ok(format!("[{}]", items.join(", ")))
             }
             Pattern::BitArray { segments, .. } => {
                 let items = segments
@@ -1391,6 +1451,20 @@ impl<'a> PatternRender<'a> {
             }
             other => bail!("pattern not supported in Milestone 2: {other:?}"),
         }
+    }
+}
+
+/// Bindings of a clause whose subject is a borrowed list (`match xs.as_slice()`):
+/// a bare variable (`lines -> ...`) binds the whole slice, so it is borrowed
+/// too, as are the variables inside list patterns.
+fn collect_list_subject_bindings(pattern: &Pattern<Arc<Type>>, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Variable { name, .. } => out.push(name.to_string()),
+        Pattern::Assign { name, pattern, .. } => {
+            out.push(name.to_string());
+            collect_list_subject_bindings(pattern, out);
+        }
+        other => collect_list_bindings(other, out),
     }
 }
 
@@ -1475,6 +1549,8 @@ fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
                 if type_is_copy(type_) {
                     Ok(format!("*({name})"))
+                } else if is_list_type(type_) {
+                    Ok(format!("{name}.to_vec()"))
                 } else {
                     Ok(format!("{name}.clone()"))
                 }
@@ -2026,7 +2102,7 @@ mod tests {
     #[test]
     fn generic_function_declares_type_parameters() {
         let code = compile("pub fn identity(x) {\n  x\n}\n");
-        assert_eq!(code, "pub fn identity<T>(x: T) -> T {\n    x\n}\n\n");
+        assert_eq!(code, "pub fn identity<T: Clone + std::fmt::Debug>(x: T) -> T {\n    x\n}\n\n");
     }
 
     #[test]
@@ -2034,5 +2110,59 @@ mod tests {
         let code = compile("pub fn cons(x: Int, xs: List(Int)) -> List(Int) {\n  [x, ..xs]\n}\n");
         assert!(code.contains("let mut __cons = vec![x];"), "{code}");
         assert!(code.contains("__cons.extend(xs);"), "{code}");
+    }
+
+    #[test]
+    fn list_tail_pattern_is_a_slice_binding() {
+        let code = compile(
+            "pub fn sum(xs: List(Int)) -> Int {\n  case xs {\n    [] -> 0\n    [x, ..rest] -> x + sum(rest)\n  }\n}\n",
+        );
+        assert!(code.contains("[x, rest @ ..] =>"), "{code}");
+        assert!(code.contains("sum(rest.to_vec())"), "{code}");
+    }
+
+    #[test]
+    fn discarded_list_tail_is_bare_rest() {
+        let code = compile(
+            "pub fn two(xs: List(Int)) -> Int {\n  case xs {\n    [a, _, .._] -> a\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("[a, _, ..] =>"), "{code}");
+    }
+
+    #[test]
+    fn whole_list_binding_is_owned_again() {
+        let code = compile(
+            "pub fn n(xs: List(Int)) -> List(Int) {\n  case xs {\n    [] -> []\n    all -> all\n  }\n}\n",
+        );
+        assert!(code.contains("all => all.to_vec()"), "{code}");
+    }
+
+    #[test]
+    fn labelled_variants_are_struct_variants() {
+        let code = compile(
+            "pub type K {\n  A\n  B(weight: Int)\n}\npub fn w(k: K) -> Int {\n  case k {\n    B(weight: w) -> w\n    A -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("B { weight: i64 },"), "{code}");
+        assert!(code.contains("K::B { weight: w } =>"), "{code}");
+    }
+
+    #[test]
+    fn unlabelled_single_constructor_is_tuple_struct() {
+        let code = compile("pub type P {\n  P(Int, String)\n}\npub fn mk() -> P {\n  P(1, \"a\")\n}\n");
+        assert!(code.contains("pub struct P(pub i64, pub String);"), "{code}");
+        assert!(code.contains("P(1i64, \"a\".to_string())"), "{code}");
+    }
+
+    #[test]
+    fn rust_keywords_become_raw_identifiers() {
+        let code = compile("fn try(match: Int) -> Int {\n  match + 1\n}\npub fn go() -> Int {\n  try(1)\n}\n");
+        assert!(code.contains("fn r#try(r#match: i64) -> i64"), "{code}");
+        assert!(code.contains("r#try(1i64)"), "{code}");
+    }
+
+    #[test]
+    fn string_escapes_pass_through() {
+        let code = compile("pub fn nl() -> String {\n  \"a\\nb\\t\\\"q\\\"\"\n}\n");
+        assert!(code.contains("\"a\\nb\\t\\\"q\\\"\".to_string()"), "{code}");
     }
 }

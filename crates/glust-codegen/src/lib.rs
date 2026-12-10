@@ -1178,7 +1178,28 @@ fn var_to_rust(name: &str, ctx: &Context) -> String {
             } => format!("{type_name}::{variant}"),
         };
     }
-    name.to_string()
+    rust_ident(name)
+}
+
+/// A Gleam name as a Rust identifier: names that are Rust keywords but legal
+/// in Gleam (`try`, `match`, `loop`, `ref`, ...) become raw identifiers
+/// (`r#try`); the few that cannot be raw (`self`, `super`, `crate`, `Self`)
+/// get a trailing underscore.
+pub(crate) fn rust_ident(name: &str) -> String {
+    const RAW: &[&str] = &[
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do",
+        "dyn", "else", "enum", "extern", "final", "fn", "for", "gen", "if", "impl", "in", "loop",
+        "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+        "static", "struct", "trait", "try", "typeof", "unsafe", "unsized", "use", "virtual",
+        "where", "while", "yield",
+    ];
+    if RAW.contains(&name) {
+        format!("r#{name}")
+    } else if matches!(name, "self" | "super" | "crate" | "Self") {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
 }
 
 /// Escape a Gleam string literal body as a Rust string literal body.
@@ -1186,8 +1207,8 @@ pub(crate) fn escape_string(value: &str) -> String {
     let escaped = value
         .chars()
         .flat_map(|c| match c {
-            '"' => "\\\"".chars().collect::<Vec<_>>(),
-            '\\' => "\\\\".chars().collect::<Vec<_>>(),
+            // gleam-core keeps escapes raw (`\n` stays two chars); Gleam's
+            // escapes match Rust's, so pass them through unchanged.
             _ => vec![c],
         })
         .collect::<String>();

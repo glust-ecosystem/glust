@@ -41,3 +41,10 @@ pub fn replace(result: Result(a, e), value: b) -> Result(b, e) {
 pub fn map2(first: Result(a, e), second: Result(b, e), fun: fn(a, b) -> c) -> Result(c, e) {
   todo
 }
+pub fn all(results: List(Result(a, e))) -> Result(List(a), e) {
+  todo
+}
+
+pub fn values(results: List(Result(a, e))) -> List(a) {
+  todo
+}
