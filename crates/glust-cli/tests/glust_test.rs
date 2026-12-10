@@ -19,14 +19,98 @@ fn runs_tests_reports_failures_and_exit_code() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    assert_eq!(output.status.code(), Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
     assert!(stdout.contains("ok   calc_test.add_test"), "{stdout}");
     assert!(stdout.contains("ok   calc_test.add_zero_test"), "{stdout}");
     assert!(stdout.contains("FAIL calc_test.wrong_sum_test"), "{stdout}");
-    assert!(stdout.contains("FAIL calc_test.panics_with_message_test: boom"), "{stdout}");
+    assert!(
+        stdout.contains("FAIL calc_test.panics_with_message_test: boom"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("helper_test"), "{stdout}");
     assert!(!stdout.contains("private_test"), "{stdout}");
     assert!(stdout.contains("2 passed, 2 failed"), "{stdout}");
+}
+
+/// Path dependencies from `[dependencies]` in gleam.toml: a dependency's
+/// own dependency, a Rust port shipped by a dependency, and no dependency
+/// tests in the run.
+#[test]
+fn path_dependencies_are_compiled_with_the_package() {
+    let work = copy_fixture("pathdeps");
+    let output = glust(
+        &["test", "--path"],
+        &work.path().join("pathdeps/app"),
+        &work,
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("ok   app_test.title_test"), "{stdout}");
+    assert!(
+        stdout.contains("ok   app_test.transitive_dependency_test"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("never_runs_test"), "{stdout}");
+    assert!(stdout.contains("2 passed, 0 failed"), "{stdout}");
+}
+
+#[test]
+fn path_dependency_errors_name_the_problem() {
+    // A module name defined twice.
+    let work = copy_fixture("pathdeps");
+    let app = work.path().join("pathdeps/app");
+    std::fs::create_dir_all(app.join("src/glust_text")).unwrap();
+    std::fs::write(app.join("src/glust_text/words.gleam"), "pub fn x() { 1 }\n").unwrap();
+    let output = glust(&["build", "--path"], &app, &work);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("two files define the module `glust_text/words`"),
+        "{stderr}"
+    );
+
+    // A path that does not exist.
+    let work = copy_fixture("pathdeps");
+    let app = work.path().join("pathdeps/app");
+    std::fs::remove_dir_all(work.path().join("pathdeps/glue/glust_text")).unwrap();
+    let output = glust(&["build", "--path"], &app, &work);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("dependency `glust_text` points to"),
+        "{stderr}"
+    );
+}
+
+fn copy_fixture(name: &str) -> tempfile::TempDir {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let work = tempfile::TempDir::new().expect("temp dir");
+    copy_dir(&fixture, &work.path().join(name));
+    work
+}
+
+fn glust(
+    args: &[&str],
+    project: &std::path::Path,
+    work: &tempfile::TempDir,
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(args)
+        .arg(project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run glust")
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {

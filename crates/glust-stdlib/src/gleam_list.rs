@@ -60,7 +60,10 @@ pub fn index<T>(list: Vec<T>, i: i64) -> Result<T, ()> {
 }
 
 /// Stable merge sort (Rust's `sort_by` is stable), as Gleam's `list.sort` is.
-pub fn sort<T: Clone>(mut list: Vec<T>, compare: impl Fn(T, T) -> crate::gleam_order::Order) -> Vec<T> {
+pub fn sort<T: Clone>(
+    mut list: Vec<T>,
+    compare: impl Fn(T, T) -> crate::gleam_order::Order,
+) -> Vec<T> {
     list.sort_by(|a, b| match compare(a.clone(), b.clone()) {
         crate::gleam_order::Order::Lt => std::cmp::Ordering::Less,
         crate::gleam_order::Order::Eq => std::cmp::Ordering::Equal,

@@ -303,7 +303,14 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     let generic_decl = if generic_names.is_empty() {
         String::new()
     } else {
-        format!("<{}>", generic_names.iter().map(|g| format!("{g}: Clone + std::fmt::Debug")).collect::<Vec<_>>().join(", "))
+        format!(
+            "<{}>",
+            generic_names
+                .iter()
+                .map(|g| format!("{g}: Clone + std::fmt::Debug"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     };
 
     let args = function
@@ -1455,9 +1462,11 @@ impl<'a> PatternRender<'a> {
             Pattern::Float { value, .. } => Ok(value.to_string()),
             Pattern::Variable { name, .. } => Ok(crate::rust_ident(name)),
             Pattern::Discard { .. } => Ok("_".to_string()),
-            Pattern::Assign { name, pattern, .. } => {
-                Ok(format!("{} @ {}", crate::rust_ident(name), self.render(pattern)?))
-            }
+            Pattern::Assign { name, pattern, .. } => Ok(format!(
+                "{} @ {}",
+                crate::rust_ident(name),
+                self.render(pattern)?
+            )),
             Pattern::Tuple { elements, .. } => {
                 let items = elements
                     .iter()
@@ -1849,8 +1858,8 @@ fn generic_letter(index: usize, map: &mut HashMap<u64, String>, id: u64) {
 /// first-use order.
 fn closure_captures(body: &[TypedStatement], inside: &[(u32, u32)]) -> Vec<(String, Arc<Type>)> {
     use gleam_core::ast::visit::{self, Visit};
-    use src_span::SrcSpan;
     use gleam_core::type_::{ValueConstructor, ValueConstructorVariant};
+    use src_span::SrcSpan;
 
     struct Captures<'a> {
         inside: &'a [(u32, u32)],
@@ -1869,12 +1878,16 @@ fn closure_captures(body: &[TypedStatement], inside: &[(u32, u32)]) -> Vec<(Stri
                     .iter()
                     .any(|(start, end)| location.start >= *start && location.end <= *end);
                 if !inside && !self.found.iter().any(|(n, _)| n == name.as_str()) {
-                    self.found.push((name.to_string(), constructor.type_.clone()));
+                    self.found
+                        .push((name.to_string(), constructor.type_.clone()));
                 }
             }
         }
     }
-    let mut captures = Captures { inside, found: Vec::new() };
+    let mut captures = Captures {
+        inside,
+        found: Vec::new(),
+    };
     for statement in body {
         visit::Visit::visit_typed_statement(&mut captures, statement);
     }
@@ -2192,9 +2205,7 @@ mod tests {
 
     #[test]
     fn closures_clone_their_captures_and_move() {
-        let code = compile(
-            "pub fn adder(x: Int) -> fn(Int) -> Int {\n  fn(y) { x + y }\n}\n",
-        );
+        let code = compile("pub fn adder(x: Int) -> fn(Int) -> Int {\n  fn(y) { x + y }\n}\n");
         assert!(code.contains("-> impl Fn(i64) -> i64"), "{code}");
         assert!(code.contains("let x = x.clone();"), "{code}");
         assert!(code.contains("move |y: i64|"), "{code}");
@@ -2261,7 +2272,10 @@ mod tests {
     #[test]
     fn generic_function_declares_type_parameters() {
         let code = compile("pub fn identity(x) {\n  x\n}\n");
-        assert_eq!(code, "pub fn identity<T: Clone + std::fmt::Debug>(x: T) -> T {\n    x\n}\n\n");
+        assert_eq!(
+            code,
+            "pub fn identity<T: Clone + std::fmt::Debug>(x: T) -> T {\n    x\n}\n\n"
+        );
     }
 
     #[test]
@@ -2273,7 +2287,8 @@ mod tests {
 
     #[test]
     fn variables_in_lists_and_tuples_are_cloned() {
-        let code = compile("pub fn twice(s: String) -> #(List(String), String) {\n  #([s, s], s)\n}\n");
+        let code =
+            compile("pub fn twice(s: String) -> #(List(String), String) {\n  #([s, s], s)\n}\n");
         assert!(code.contains("vec![s.clone(), s.clone()]"), "{code}");
     }
 
@@ -2281,7 +2296,10 @@ mod tests {
     fn bit_array_literals_are_bytes() {
         let code = compile("pub fn b(n: String) -> BitArray {\n  <<1, n:utf8>>\n}\n");
         assert!(code.contains("__bits.push((1i64) as u8);"), "{code}");
-        assert!(code.contains("__bits.extend_from_slice((n).as_bytes());"), "{code}");
+        assert!(
+            code.contains("__bits.extend_from_slice((n).as_bytes());"),
+            "{code}"
+        );
     }
 
     #[test]
@@ -2320,14 +2338,20 @@ mod tests {
 
     #[test]
     fn unlabelled_single_constructor_is_tuple_struct() {
-        let code = compile("pub type P {\n  P(Int, String)\n}\npub fn mk() -> P {\n  P(1, \"a\")\n}\n");
-        assert!(code.contains("pub struct P(pub i64, pub String);"), "{code}");
+        let code =
+            compile("pub type P {\n  P(Int, String)\n}\npub fn mk() -> P {\n  P(1, \"a\")\n}\n");
+        assert!(
+            code.contains("pub struct P(pub i64, pub String);"),
+            "{code}"
+        );
         assert!(code.contains("P(1i64, \"a\".to_string())"), "{code}");
     }
 
     #[test]
     fn rust_keywords_become_raw_identifiers() {
-        let code = compile("fn try(match: Int) -> Int {\n  match + 1\n}\npub fn go() -> Int {\n  try(1)\n}\n");
+        let code = compile(
+            "fn try(match: Int) -> Int {\n  match + 1\n}\npub fn go() -> Int {\n  try(1)\n}\n",
+        );
         assert!(code.contains("fn r#try(r#match: i64) -> i64"), "{code}");
         assert!(code.contains("r#try(1i64)"), "{code}");
     }
@@ -2374,7 +2398,9 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
     for (value, kind) in parts {
         match kind {
             BitSegment::Byte => out.push_str(&format!("__bits.push(({value}) as u8); ")),
-            BitSegment::Utf8 => out.push_str(&format!("__bits.extend_from_slice(({value}).as_bytes()); ")),
+            BitSegment::Utf8 => {
+                out.push_str(&format!("__bits.extend_from_slice(({value}).as_bytes()); "))
+            }
             BitSegment::Bytes => out.push_str(&format!("__bits.extend_from_slice(&({value})); ")),
         }
     }

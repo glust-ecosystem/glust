@@ -120,7 +120,14 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     if sources.is_empty() {
         bail!("no `.gleam` files found under {root}");
     }
-    info!("found {} module(s)", sources.len());
+    let packages = path_dependencies(&root)?;
+    let all_sources = package_sources(&root, &sources, &packages)?;
+    info!(
+        "found {} module(s), {} in {} path dependencies",
+        all_sources.len(),
+        all_sources.len() - sources.len(),
+        packages.len()
+    );
 
     let build_dir = root.join(".glust");
     if build_dir.exists() {
@@ -142,7 +149,7 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     // One Rust module per Gleam module, plus a `lib.rs` declaring them all.
     // Stdlib modules are copied in as hand-written Rust implementations.
     let mut lib = String::new();
-    let config = GlustConfig::load(&root)?;
+    let config = merged_config(&root, &packages)?;
     // `[ffi.mappings.<ext>] module = "ports_x"` routes wrappers that call
     // `ext::*` to the local port module instead (`crate::ports_x::*`).
     let external_routing: std::collections::HashMap<String, String> = config
@@ -157,7 +164,7 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let (transpiled, typed) = transpile_package(&sources, &root, &external_routing)?;
+    let (transpiled, typed) = transpile_package(&all_sources, &external_routing)?;
     for (module, rust) in &transpiled {
         lib.push_str(&format!("pub mod {module};\n"));
         fs::write(src_dir.join(format!("{module}.rs")), rust)
@@ -240,23 +247,33 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     // Port modules (`ports_*.rs`) are hand-written Rust shipped with the
     // package; they live in the project's `ports/` directory and are copied in
     // as sibling modules so `@external` wrappers can call them.
-    let ports_dir = root.join("ports");
-    if ports_dir.is_dir() {
-        for entry in std::fs::read_dir(&ports_dir).context("read ports directory")? {
-            let entry = entry?;
-            let path = Utf8PathBuf::from_path_buf(entry.path())
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 port path"))?;
-            let Some(file_name) = path.file_name() else {
-                continue;
-            };
-            let file_name = file_name.to_string();
-            if !file_name.starts_with("ports_") || !file_name.ends_with(".rs") {
-                continue;
+    // Each path dependency ships its own ports; two packages may not ship the
+    // same port file.
+    let mut port_owner: std::collections::HashMap<String, Utf8PathBuf> = Default::default();
+    for package in std::iter::once(&root).chain(packages.iter()) {
+        let ports_dir = package.join("ports");
+        if ports_dir.is_dir() {
+            for entry in std::fs::read_dir(&ports_dir).context("read ports directory")? {
+                let entry = entry?;
+                let path = Utf8PathBuf::from_path_buf(entry.path())
+                    .map_err(|_| anyhow::anyhow!("non-UTF-8 port path"))?;
+                let Some(file_name) = path.file_name() else {
+                    continue;
+                };
+                let file_name = file_name.to_string();
+                if !file_name.starts_with("ports_") || !file_name.ends_with(".rs") {
+                    continue;
+                }
+                if let Some(other) = port_owner.insert(file_name.clone(), package.clone()) {
+                    bail!(
+                        "both {other} and {package} ship the port `ports/{file_name}`; rename one"
+                    );
+                }
+                let module = file_name.trim_end_matches(".rs").to_string();
+                lib.push_str(&format!("pub mod {module};\n"));
+                fs::copy(&path, src_dir.join(&file_name))
+                    .with_context(|| format!("copy port {path}"))?;
             }
-            let module = file_name.trim_end_matches(".rs").to_string();
-            lib.push_str(&format!("pub mod {module};\n"));
-            fs::copy(&path, src_dir.join(&file_name))
-                .with_context(|| format!("copy port {path}"))?;
         }
     }
     fs::write(src_dir.join("lib.rs"), lib).context("write lib.rs")?;
@@ -370,7 +387,9 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
         bail!("no `.gleam` files found under {root}");
     }
     let extra = glust_parser::infer_stdlib_interfaces()?;
-    let modules = glust_parser::infer_package_with(&sources, &root, &extra)
+    let packages = path_dependencies(&root)?;
+    let all_sources = package_sources(&root, &sources, &packages)?;
+    let modules = glust_parser::infer_packages_with(&all_sources, &extra)
         .context("type analysis failed; `glust ffi resolve` requires the typed pipeline")?;
 
     // Bindings already covered by `[ffi.mappings]` — routed to a port module
@@ -478,15 +497,14 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
 /// stdlib. When type analysis fails — e.g. features with no stdlib bridge yet —
 /// fall back to the untyped Milestone 1 pipeline, one module at a time.
 fn transpile_package(
-    sources: &[Utf8PathBuf],
-    root: &Utf8PathBuf,
+    sources: &[(Utf8PathBuf, Utf8PathBuf)],
     external_routing: &std::collections::HashMap<String, String>,
 ) -> Result<Transpiled> {
     // Type-check the stdlib once; its interfaces make `gleam/list` etc.
     // importable by user code.
     let extra = glust_parser::infer_stdlib_interfaces()?;
 
-    match glust_parser::infer_package_with(sources, root, &extra) {
+    match glust_parser::infer_packages_with(sources, &extra) {
         Ok(modules) => {
             let extra: std::collections::HashMap<_, _> = extra
                 .into_iter()
@@ -506,7 +524,7 @@ fn transpile_package(
             );
             let rust = sources
                 .iter()
-                .map(|path| {
+                .map(|(path, root)| {
                     let parsed = glust_parser::parse_file(path)
                         .with_context(|| format!("parse {}", path.as_str()))?;
                     let rust = glust_codegen::generate_module(&parsed.module)
@@ -514,8 +532,15 @@ fn transpile_package(
                     let module = rust_module_name(&module_name(path, root));
                     Ok((module, rust))
                 })
-                .collect::<Result<_>>()?;
-            Ok((rust, None))
+                .collect::<Result<_>>();
+            // When the fallback fails too, the type error is the one to show:
+            // the fallback's message (often a missing annotation) hides it.
+            match rust {
+                Ok(rust) => Ok((rust, None)),
+                Err(fallback_error) => Err(infer_error.context(format!(
+                    "type analysis failed, and the untyped fallback failed too ({fallback_error:#})"
+                ))),
+            }
         }
     }
 }
@@ -647,6 +672,83 @@ fn run() -> i32 {{
 }
 
 /// Recursively collect `.gleam` files under `root`, skipping hidden/build dirs.
+/// The package roots of every path dependency, direct or not, in the order
+/// found. Read from `[dependencies]` in each `gleam.toml`; entries without a
+/// `path` (Hex packages) are not supported by Glust and are skipped with a
+/// message.
+fn path_dependencies(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
+    let root_real = root.canonicalize_utf8().context("resolve project path")?;
+    let mut found: Vec<Utf8PathBuf> = Vec::new();
+    let mut seen = vec![root_real.clone()];
+    let mut stack = vec![root_real];
+    while let Some(package) = stack.pop() {
+        let manifest = package.join("gleam.toml");
+        if !manifest.exists() {
+            continue;
+        }
+        let text = fs::read_to_string(&manifest).with_context(|| format!("read {manifest}"))?;
+        let value: toml::Value =
+            toml::from_str(&text).with_context(|| format!("parse {manifest}"))?;
+        let Some(deps) = value.get("dependencies").and_then(|d| d.as_table()) else {
+            continue;
+        };
+        for (name, spec) in deps {
+            let Some(path) = spec.get("path").and_then(|p| p.as_str()) else {
+                info!("{manifest}: skipping `{name}`; Glust supports only path dependencies");
+                continue;
+            };
+            let dep = package.join(path);
+            let dep = dep.canonicalize_utf8().with_context(|| {
+                format!("{manifest}: dependency `{name}` points to {dep}, which does not exist")
+            })?;
+            if !dep.join("src").is_dir() {
+                bail!("{manifest}: dependency `{name}` at {dep} has no src/ directory");
+            }
+            if !seen.contains(&dep) {
+                seen.push(dep.clone());
+                found.push(dep.clone());
+                stack.push(dep);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Every source to compile, paired with the root of its package: the root
+/// package's files, then each path dependency's `src/` (never its tests).
+fn package_sources(
+    root: &Utf8PathBuf,
+    sources: &[Utf8PathBuf],
+    packages: &[Utf8PathBuf],
+) -> Result<Vec<(Utf8PathBuf, Utf8PathBuf)>> {
+    let mut all: Vec<_> = sources
+        .iter()
+        .map(|path| (path.clone(), root.clone()))
+        .collect();
+    for package in packages {
+        for path in find_gleam_files(&package.join("src"))? {
+            all.push((path, package.clone()));
+        }
+    }
+    Ok(all)
+}
+
+/// The root package's `glust.toml`, plus each path dependency's
+/// `[ffi.mappings]` entries that the root does not set itself.
+fn merged_config(root: &Utf8PathBuf, packages: &[Utf8PathBuf]) -> Result<GlustConfig> {
+    let mut config = GlustConfig::load(root)?;
+    for package in packages {
+        let Some(dep_ffi) = GlustConfig::load(package)?.ffi else {
+            continue;
+        };
+        let ffi = config.ffi.get_or_insert_with(Default::default);
+        for (key, mapping) in dep_ffi.mappings {
+            ffi.mappings.entry(key).or_insert(mapping);
+        }
+    }
+    Ok(config)
+}
+
 fn find_gleam_files(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
     let mut sources = Vec::new();
     let mut stack = vec![root.clone()];

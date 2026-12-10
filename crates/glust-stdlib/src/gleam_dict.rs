@@ -82,7 +82,9 @@ pub fn map_values<K: Clone, V, U>(dict: Vec<(K, V)>, fun: impl Fn(K, V) -> U) ->
 }
 
 pub fn filter<K: Clone, V: Clone>(dict: Vec<(K, V)>, fun: impl Fn(K, V) -> bool) -> Vec<(K, V)> {
-    dict.into_iter().filter(|(k, v)| fun(k.clone(), v.clone())).collect()
+    dict.into_iter()
+        .filter(|(k, v)| fun(k.clone(), v.clone()))
+        .collect()
 }
 
 pub fn take<K: PartialEq, V>(mut dict: Vec<(K, V)>, keys: Vec<K>) -> Vec<(K, V)> {

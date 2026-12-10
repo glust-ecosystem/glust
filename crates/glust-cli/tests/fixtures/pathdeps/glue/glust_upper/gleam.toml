@@ -1,0 +1,6 @@
+name = "glust_upper"
+version = "0.1.0"
+target = "erlang"
+
+[dependencies]
+glust_text = { path = "../glust_text" }

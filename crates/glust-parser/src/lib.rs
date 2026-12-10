@@ -79,6 +79,21 @@ pub fn infer_package_with(
     root: &Utf8PathBuf,
     extra: &im::HashMap<EcoString, ModuleInterface>,
 ) -> Result<Vec<(String, TypedModule)>> {
+    let sources = sources
+        .iter()
+        .map(|path| (path.clone(), root.clone()))
+        .collect::<Vec<_>>();
+    infer_packages_with(&sources, extra)
+}
+
+/// Like [`infer_package_with`], but each source names the root of the package
+/// it belongs to, so a package and its path dependencies are checked together.
+/// Each module is named relative to its own package (`<root>/src/x.gleam` →
+/// `x`). Two files with the same module name are an error.
+pub fn infer_packages_with(
+    sources: &[(Utf8PathBuf, Utf8PathBuf)],
+    extra: &im::HashMap<EcoString, ModuleInterface>,
+) -> Result<Vec<(String, TypedModule)>> {
     let ids = UniqueIdGenerator::new();
     let config = PackageConfig {
         name: "glust".into(),
@@ -94,9 +109,16 @@ pub fn infer_package_with(
 
     // Parse every module, naming it by its package-relative path.
     let mut remaining = Vec::new();
-    for path in sources {
-        let mut module = parse_file(path)?.module;
+    let mut seen: std::collections::HashMap<String, &Utf8PathBuf> = Default::default();
+    for (path, root) in sources {
         let name = gleam_module_name(path, root);
+        if let Some(other) = seen.insert(name.clone(), path) {
+            bail!("two files define the module `{name}`: {other} and {path}");
+        }
+        if extra.contains_key(name.as_str()) {
+            bail!("{path} defines `{name}`, which is a Glust stdlib module");
+        }
+        let mut module = parse_file(path)?.module;
         module.name = name.clone().into();
         let src = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path))?;
@@ -127,14 +149,23 @@ pub fn infer_package_with(
         }
 
         if !progress {
+            // Name each stuck module with the imports it is waiting for, so a
+            // missing dependency is easy to tell apart from a cycle.
             let stuck = next
                 .iter()
-                .map(|(name, _, _)| name.clone())
+                .map(|(name, module, _)| {
+                    let waiting = module_imports(module)
+                        .into_iter()
+                        .filter(|import| !importable_modules.contains_key(import.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{name} (waits for {waiting})")
+                })
                 .collect::<Vec<_>>()
-                .join(", ");
+                .join("; ");
             bail!(
-                "cannot resolve imports for module(s): {stuck} \
-                 (missing import or cyclic dependency)"
+                "cannot resolve imports: {stuck}. A module that is not in this \
+                 package or a path dependency is missing; one inside them is part of a cycle"
             );
         }
         remaining = next;
