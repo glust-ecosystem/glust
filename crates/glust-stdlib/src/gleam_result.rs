@@ -13,6 +13,12 @@ pub fn then<T, U, E>(result: Result<T, E>, fun: impl Fn(T) -> Result<U, E>) -> R
     result.and_then(fun)
 }
 
+/// `try` is a Rust keyword, so the function is spelled `r#try` here; generated
+/// code calls it as `result::r#try`.
+pub fn r#try<T, U, E>(result: Result<T, E>, fun: impl Fn(T) -> Result<U, E>) -> Result<U, E> {
+    result.and_then(fun)
+}
+
 pub fn unwrap<T, E>(result: Result<T, E>, default: T) -> T {
     result.unwrap_or(default)
 }

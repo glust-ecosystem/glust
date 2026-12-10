@@ -6,6 +6,10 @@ pub fn map_error(result: Result(a, e), fun: fn(e) -> f) -> Result(a, f) {
   todo
 }
 
+pub fn try(result: Result(a, e), fun: fn(a) -> Result(b, e)) -> Result(b, e) {
+  todo
+}
+
 pub fn then(result: Result(a, e), fun: fn(a) -> Result(b, e)) -> Result(b, e) {
   todo
 }
