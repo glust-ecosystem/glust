@@ -530,13 +530,13 @@ fn emit_assert(
     // borrowed subject; its bindings are then references.
     let mut borrowed = Vec::new();
     collect_list_bindings(&assignment.pattern, &mut borrowed);
-    let borrow_subject = !borrowed.is_empty() || is_list_pattern(&assignment.pattern);
+    let borrow_subject = is_list_pattern(&assignment.pattern);
     for name in &borrowed {
         ctx.borrowed_bindings.borrow_mut().insert(name.clone());
     }
 
-    let pattern = renderer.render(&assignment.pattern)?;
-    let string_guard = renderer.into_guard();
+    let pattern = renderer.render_top(&assignment.pattern, borrow_subject)?;
+    let string_guard = renderer.guard_with(None);
     let guard = match string_guard {
         Some(extra) => format!(" if {extra}"),
         None => String::new(),
@@ -577,12 +577,12 @@ fn emit_assert(
         if rest.is_empty() {
             out.push_line(format!("{pattern}{guard} => {{}},"));
         } else {
+            let mut body = Emitter::new();
+            emit_statements(&mut body, rest, generics, ctx)?;
+            let body = renderer.wrap(body.finish_inline());
             let mut arm = Emitter::new();
             arm.push_line(format!("{pattern}{guard} => {{"));
-            {
-                let _indent = arm.indent();
-                emit_statements(&mut arm, rest, generics, ctx)?;
-            }
+            arm.push_line_indented(body);
             arm.push_line("},");
             out.push_line(arm.finish_inline());
         }
@@ -1244,13 +1244,16 @@ fn case_to_rust(
     // dereferenced/cloned on use.
     let borrow_subject = is_list_type(&subject.type_());
     let mut borrowed = Vec::new();
-    if borrow_subject {
-        for clause in clauses {
+    for clause in clauses {
+        if borrow_subject {
             collect_list_subject_bindings(&clause.pattern[0], &mut borrowed);
+        } else {
+            // Lists nested in the pattern are matched as slices too.
+            collect_list_bindings(&clause.pattern[0], &mut borrowed);
         }
-        for name in &borrowed {
-            ctx.borrowed_bindings.borrow_mut().insert(name.clone());
-        }
+    }
+    for name in &borrowed {
+        ctx.borrowed_bindings.borrow_mut().insert(name.clone());
     }
 
     out.push_line(if borrow_subject {
@@ -1260,31 +1263,40 @@ fn case_to_rust(
     });
     {
         let _indent = out.indent();
+        let mut guarded = false;
         for clause in clauses {
             let mut renderer = PatternRender::new(ctx);
-            let pattern = renderer.render(&clause.pattern[0])?;
-            let guard = match &clause.guard {
-                Some(guard) => format!(" if {}", guard_to_rust(guard, ctx)?),
-                None => String::new(),
-            };
-            let string_guard = renderer.into_guard();
-            let guard = match string_guard {
-                Some(extra) if guard.is_empty() => format!(" if {extra}"),
-                Some(extra) => format!("{guard} && {extra}"),
-                None => guard,
-            };
-            let then = expr_to_rust(&clause.then, generics, ctx)?;
+            let pattern = renderer.render_top(&clause.pattern[0], borrow_subject)?;
+            let guard = case_guard(&clause.guard, &renderer, ctx)?;
+            guarded |= !guard.is_empty();
+            let then = renderer.wrap(expr_to_rust(&clause.then, generics, ctx)?);
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
+        push_exhaustive_arm(&mut out, guarded);
     }
     out.push_line("}");
 
-    if borrow_subject {
-        for name in &borrowed {
-            ctx.borrowed_bindings.borrow_mut().remove(name);
-        }
+    for name in &borrowed {
+        ctx.borrowed_bindings.borrow_mut().remove(name);
     }
     Ok(out.finish_inline())
+}
+
+/// A clause's `if` guard joined with the checks its pattern needs (string
+/// literals, lifted lists), or an empty string when there are none.
+fn case_guard(
+    guard: &Option<ClauseGuard<Arc<Type>>>,
+    renderer: &PatternRender,
+    ctx: &Context,
+) -> Result<String> {
+    let user = match guard {
+        Some(guard) => Some(guard_to_rust(guard, ctx)?),
+        None => None,
+    };
+    Ok(match renderer.guard_with(user) {
+        Some(guard) => format!(" if {guard}"),
+        None => String::new(),
+    })
 }
 
 /// Attempt to render a `case` on booleans as an `if/else` chain.
@@ -1349,6 +1361,9 @@ fn case_multi_to_rust(
                 }
                 Ok(format!("{}.as_slice()", expr_to_rust(s, generics, ctx)?))
             } else {
+                for clause in clauses {
+                    collect_list_bindings(&clause.pattern[i], &mut borrowed);
+                }
                 expr_to_rust(s, generics, ctx)
             }
         })
@@ -1367,33 +1382,28 @@ fn case_multi_to_rust(
     out.push_line(format!("match {subject} {{"));
     {
         let _indent = out.indent();
+        let mut guarded = false;
         for clause in clauses {
             // Each clause's pattern is a MultiPattern (one pattern per subject)
             // We need to render it as a tuple pattern
             let mut renderer = PatternRender::new(ctx);
-            let pattern = if clause.pattern.len() == 1 {
-                renderer.render(&clause.pattern[0])?
+            let items = clause
+                .pattern
+                .iter()
+                .zip(subjects)
+                .map(|(p, s)| renderer.render_top(p, is_list_type(&s.type_())))
+                .collect::<Result<Vec<_>>>()?;
+            let pattern = if items.len() == 1 {
+                items[0].clone()
             } else {
-                let items = clause
-                    .pattern
-                    .iter()
-                    .map(|p| renderer.render(p))
-                    .collect::<Result<Vec<_>>>()?;
                 format!("({})", items.join(", "))
             };
-            let guard = match &clause.guard {
-                Some(guard) => format!(" if {}", guard_to_rust(guard, ctx)?),
-                None => String::new(),
-            };
-            let string_guard = renderer.into_guard();
-            let guard = match string_guard {
-                Some(extra) if guard.is_empty() => format!(" if {extra}"),
-                Some(extra) => format!("{guard} && {extra}"),
-                None => guard,
-            };
-            let then = expr_to_rust(&clause.then, generics, ctx)?;
+            let guard = case_guard(&clause.guard, &renderer, ctx)?;
+            guarded |= !guard.is_empty();
+            let then = renderer.wrap(expr_to_rust(&clause.then, generics, ctx)?);
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
+        push_exhaustive_arm(&mut out, guarded);
     }
     out.push_line("}");
 
@@ -1401,6 +1411,16 @@ fn case_multi_to_rust(
         ctx.borrowed_bindings.borrow_mut().remove(name);
     }
     Ok(out.finish_inline())
+}
+
+/// Gleam has already proved the `case` exhaustive, but Rust does not count
+/// arms with guards (string literals and nested lists become guards), so a
+/// guarded `match` gets a final arm Rust can accept.
+fn push_exhaustive_arm(out: &mut Emitter, guarded: bool) {
+    if guarded {
+        out.push_line("#[allow(unreachable_patterns)]");
+        out.push_line("_ => unreachable!(\"the case is exhaustive\"),");
+    }
 }
 
 enum BoolPattern {
@@ -1429,6 +1449,17 @@ struct PatternRender<'a> {
     ctx: &'a Context,
     counter: usize,
     guards: Vec<String>,
+    lifts: Vec<Lift>,
+}
+
+/// A list pattern below a constructor, tuple or another list (`Ok([a])`,
+/// `[[a]]`). Rust slice patterns only match a slice, never a `Vec` inside
+/// another value, so the list is bound to `binder`, checked in the guard with
+/// `matches!(binder.as_slice(), pattern)`, and matched again around the arm's
+/// body to bind its variables.
+struct Lift {
+    binder: String,
+    pattern: String,
 }
 
 impl<'a> PatternRender<'a> {
@@ -1437,17 +1468,100 @@ impl<'a> PatternRender<'a> {
             ctx,
             counter: 0,
             guards: Vec::new(),
+            lifts: Vec::new(),
         }
     }
 
-    /// The guard conditions accumulated from string-literal patterns, joined
-    /// with `&&`, or `None` when there were none.
-    fn into_guard(self) -> Option<String> {
-        if self.guards.is_empty() {
-            None
-        } else {
-            Some(self.guards.join(" && "))
+    /// The checks the pattern needs beyond its shape, followed by `extra`
+    /// (a clause's own `if`), or `None` when there are none.
+    ///
+    /// Lifted lists are checked one inside the other, in the order their
+    /// binders are bound, and the other checks go innermost, where every
+    /// variable of the pattern is bound:
+    /// `matches!(__l0.as_slice(), [a] if a.as_str() == "x" && extra)`.
+    fn guard_with(&self, extra: Option<String>) -> Option<String> {
+        let innermost: Vec<String> = self.guards.iter().cloned().chain(extra).collect();
+        let innermost = (!innermost.is_empty()).then(|| innermost.join(" && "));
+        self.lifts.iter().rev().fold(innermost, |inner, lift| {
+            Some(match inner {
+                Some(inner) => format!(
+                    "matches!({}.as_slice(), {} if {inner})",
+                    lift.binder, lift.pattern
+                ),
+                None => format!("matches!({}.as_slice(), {})", lift.binder, lift.pattern),
+            })
+        })
+    }
+
+    /// Wrap an arm's body so that variables inside lifted list patterns are
+    /// bound. Without lifts the body is unchanged.
+    fn wrap(&self, body: String) -> String {
+        self.lifts.iter().rev().fold(body, |body, lift| {
+            format!(
+                "match {}.as_slice() {{ {} => {{ {body} }}, _ => unreachable!() }}",
+                lift.binder, lift.pattern
+            )
+        })
+    }
+
+    /// Render a pattern matched against the subject itself. `slice` says the
+    /// subject is a borrowed list (`match xs.as_slice()`), where a list
+    /// pattern is a plain slice pattern.
+    fn render_top(&mut self, pattern: &Pattern<Arc<Type>>, slice: bool) -> Result<String> {
+        match pattern {
+            Pattern::List { .. } if slice => self.render_slice(pattern),
+            Pattern::Assign { name, pattern, .. } if slice && is_list_pattern(pattern) => {
+                Ok(format!(
+                    "{} @ {}",
+                    crate::rust_ident(name),
+                    self.render_slice(pattern)?
+                ))
+            }
+            _ => self.render(pattern),
         }
+    }
+
+    /// Render a list pattern as a slice pattern. Its elements are values, so
+    /// a list among them is lifted.
+    fn render_slice(&mut self, pattern: &Pattern<Arc<Type>>) -> Result<String> {
+        let Pattern::List { elements, tail, .. } = pattern else {
+            bail!("expected a list pattern");
+        };
+        let mut items = elements
+            .iter()
+            .map(|p| self.render(p))
+            .collect::<Result<Vec<_>>>()?;
+        // Gleam `[a, ..rest]` is the Rust slice pattern `[a, rest @ ..]`;
+        // a discarded tail (`[a, .._]`) is a bare `..`.
+        if let Some(tail) = tail {
+            let inner = self.render(&tail.pattern)?;
+            if inner.starts_with('_') {
+                items.push("..".to_string());
+            } else {
+                items.push(format!("{inner} @ .."));
+            }
+        }
+        Ok(format!("[{}]", items.join(", ")))
+    }
+
+    /// Bind a list pattern in value position to `binder` and check it in
+    /// the guard (see [`Lift`]).
+    fn lift(&mut self, binder: String, pattern: &Pattern<Arc<Type>>) -> Result<String> {
+        // Reserve the slot first: lists inside this one are lifted while it
+        // renders, and their binders are bound by this pattern.
+        let slot = self.lifts.len();
+        self.lifts.push(Lift {
+            binder: binder.clone(),
+            pattern: String::new(),
+        });
+        self.lifts[slot].pattern = self.render_slice(pattern)?;
+        Ok(binder)
+    }
+
+    fn fresh_list_binder(&mut self) -> String {
+        let name = format!("__l{}", self.counter);
+        self.counter += 1;
+        name
     }
 
     fn render(&mut self, pattern: &Pattern<Arc<Type>>) -> Result<String> {
@@ -1465,6 +1579,9 @@ impl<'a> PatternRender<'a> {
             Pattern::Float { value, .. } => Ok(value.to_string()),
             Pattern::Variable { name, .. } => Ok(crate::rust_ident(name)),
             Pattern::Discard { .. } => Ok("_".to_string()),
+            Pattern::Assign { name, pattern, .. } if is_list_pattern(pattern) => {
+                self.lift(crate::rust_ident(name), pattern)
+            }
             Pattern::Assign { name, pattern, .. } => Ok(format!(
                 "{} @ {}",
                 crate::rust_ident(name),
@@ -1477,23 +1594,9 @@ impl<'a> PatternRender<'a> {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("({})", items.join(", ")))
             }
-            Pattern::List { elements, tail, .. } => {
-                let items = elements
-                    .iter()
-                    .map(|p| self.render(p))
-                    .collect::<Result<Vec<_>>>()?;
-                // Gleam `[a, ..rest]` is the Rust slice pattern `[a, rest @ ..]`;
-                // a discarded tail (`[a, .._]`) is a bare `..`.
-                let mut items = items;
-                if let Some(tail) = tail {
-                    let inner = self.render(&tail.pattern)?;
-                    if inner.starts_with('_') {
-                        items.push("..".to_string());
-                    } else {
-                        items.push(format!("{inner} @ .."));
-                    }
-                }
-                Ok(format!("[{}]", items.join(", ")))
+            Pattern::List { .. } => {
+                let binder = self.fresh_list_binder();
+                self.lift(binder, pattern)
             }
             Pattern::BitArray { segments, .. } => {
                 let items = segments
@@ -2301,6 +2404,24 @@ mod tests {
         assert!(code.contains("__bits.push((1i64) as u8);"), "{code}");
         assert!(
             code.contains("__bits.extend_from_slice((n).as_bytes());"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn lists_inside_other_patterns_are_lifted() {
+        let code = compile(
+            "pub fn first(r: Result(List(List(Int)), Nil)) -> Int {\n  case r {\n    Ok([[x], ..]) if x > 0 -> x\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("Ok(__l0) if matches!(__l0.as_slice(), [__l1, ..] if matches!(__l1.as_slice(), [x] if *(x) > 0i64)) =>"), "{code}");
+        assert!(
+            code.contains(
+                "match __l0.as_slice() { [__l1, ..] => { match __l1.as_slice() { [x] => {"
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains("_ => unreachable!(\"the case is exhaustive\"),"),
             "{code}"
         );
     }
