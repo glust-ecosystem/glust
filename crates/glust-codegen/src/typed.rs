@@ -319,10 +319,12 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         })
         .collect::<Result<Vec<_>>>()?;
 
+    // A returned function type is `impl Fn` too, so a function can return a
+    // closure that captures its arguments (`fn adder(x) { fn(y) { x + y } }`).
     let return_ty = rust_type(
         &function.return_type,
         &mut generics,
-        false,
+        true,
         &ctx.current_module,
         ctx,
     )?;
@@ -652,13 +654,63 @@ fn expr_to_rust(
                     Ok(format!("{name}: {ty}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // Gleam values are immutable, so a closure may own a copy of every
+            // local it captures. Clone the captures into a block and make the
+            // closure `move`: it can then be returned or stored (E0373), and
+            // the originals stay usable after the closure is built.
+            // A local is defined inside the closure if it is an argument or
+            // lies within the closure or its body. (`use` callbacks have a
+            // span that does not cover their own arguments.)
+            let span = expr.location();
+            let mut inside = vec![(span.start, span.end)];
+            inside.extend(arguments.iter().map(|a| (a.location.start, a.location.end)));
+            inside.push((body.first().location().start, body.last().location().end));
+            let captures = closure_captures(body, &inside);
             let mut out = Emitter::new();
-            out.push_line(format!("|{}| {{", params.join(", ")));
-            {
-                let _indent = out.indent();
-                emit_statements(&mut out, body, generics, ctx)?;
+            if captures.is_empty() {
+                out.push_line(format!("move |{}| {{", params.join(", ")));
+            } else {
+                out.push_line("{");
             }
+            let _outer = (!captures.is_empty()).then(|| out.indent());
+            let mut unborrowed = Vec::new();
+            if !captures.is_empty() {
+                for (name, type_) in &captures {
+                    let ident = crate::rust_ident(name);
+                    let value = if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
+                        unborrowed.push(name.clone());
+                        if type_is_copy(type_) {
+                            format!("*({ident})")
+                        } else if is_list_type(type_) {
+                            format!("{ident}.to_vec()")
+                        } else {
+                            format!("{ident}.clone()")
+                        }
+                    } else {
+                        format!("{ident}.clone()")
+                    };
+                    out.push_line(format!("let {ident} = {value};"));
+                }
+                out.push_line(format!("move |{}| {{", params.join(", ")));
+            }
+            // Inside the closure the captures are owned values, not pattern
+            // borrows.
+            for name in &unborrowed {
+                ctx.borrowed_bindings.borrow_mut().remove(name.as_str());
+            }
+            let result = {
+                let _indent = out.indent();
+                emit_statements(&mut out, body, generics, ctx)
+            };
+            for name in &unborrowed {
+                ctx.borrowed_bindings.borrow_mut().insert(name.clone());
+            }
+            result?;
             out.push_line("}");
+            drop(_outer);
+            if !captures.is_empty() {
+                out.push_line("}");
+            }
             Ok(out.finish_inline())
         }
         TypedExpr::List { elements, tail, .. } => {
@@ -873,8 +925,9 @@ fn render_call(
         .map(|arg| render_arg(arg, generics, ctx))
         .collect::<Result<Vec<_>>>()?;
     // An immediately-invoked closure (`a |> f(_, ...)` desugars to one) needs
-    // parentheses: `(|x| { ... })(_pipe)`.
-    let fun = if fun.starts_with('|') {
+    // parentheses: `(move |x| { ... })(_pipe)`, also when it is the block
+    // that clones its captures (`({ let a = a.clone(); move |x| ... })(_pipe)`).
+    let fun = if fun.starts_with('|') || fun.starts_with("move |") || fun.starts_with('{') {
         format!("({fun})")
     } else {
         fun
@@ -1732,6 +1785,44 @@ fn generic_letter(index: usize, map: &mut HashMap<u64, String>, id: u64) {
     map.insert(id, letter);
 }
 
+/// Local variables a closure body uses but does not define: every `Var` that
+/// names a local whose definition lies outside every `inside` span (the
+/// closure, its arguments and its body). Returned once per name, in
+/// first-use order.
+fn closure_captures(body: &[TypedStatement], inside: &[(u32, u32)]) -> Vec<(String, Arc<Type>)> {
+    use gleam_core::ast::visit::{self, Visit};
+    use src_span::SrcSpan;
+    use gleam_core::type_::{ValueConstructor, ValueConstructorVariant};
+
+    struct Captures<'a> {
+        inside: &'a [(u32, u32)],
+        found: Vec<(String, Arc<Type>)>,
+    }
+    impl<'ast> Visit<'ast> for Captures<'_> {
+        fn visit_typed_expr_var(
+            &mut self,
+            _location: &'ast SrcSpan,
+            constructor: &'ast ValueConstructor,
+            name: &'ast ecow::EcoString,
+        ) {
+            if let ValueConstructorVariant::LocalVariable { location, .. } = &constructor.variant {
+                let inside = self
+                    .inside
+                    .iter()
+                    .any(|(start, end)| location.start >= *start && location.end <= *end);
+                if !inside && !self.found.iter().any(|(n, _)| n == name.as_str()) {
+                    self.found.push((name.to_string(), constructor.type_.clone()));
+                }
+            }
+        }
+    }
+    let mut captures = Captures { inside, found: Vec::new() };
+    for statement in body {
+        visit::Visit::visit_typed_statement(&mut captures, statement);
+    }
+    captures.found
+}
+
 /// Render a `Type` as a Rust type annotation, allocating generic letters as
 /// they are first encountered. `as_param` marks a top-level function parameter
 /// so function types become `impl Fn`, allowing capturing closures.
@@ -2038,7 +2129,17 @@ mod tests {
         let code = compile(
             "fn with_default(x, default: fn(Int) -> Int) -> Int {\n  default(x)\n}\n\npub fn main() -> Int {\n  use y <- with_default(3)\n  y * 2\n}\n",
         );
-        assert!(code.contains("with_default(3i64, |y: i64|"), "{code}");
+        assert!(code.contains("with_default(3i64, move |y: i64|"), "{code}");
+    }
+
+    #[test]
+    fn closures_clone_their_captures_and_move() {
+        let code = compile(
+            "pub fn adder(x: Int) -> fn(Int) -> Int {\n  fn(y) { x + y }\n}\n",
+        );
+        assert!(code.contains("-> impl Fn(i64) -> i64"), "{code}");
+        assert!(code.contains("let x = x.clone();"), "{code}");
+        assert!(code.contains("move |y: i64|"), "{code}");
     }
 
     #[test]

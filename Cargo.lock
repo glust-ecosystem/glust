@@ -1850,8 +1850,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "camino",
+ "ecow",
  "gleam-core",
  "glust-parser",
+ "src-span",
  "tempfile",
 ]
 

@@ -34,3 +34,4 @@ tempfile = "3"
 # See .development/research/GLEAM_COMPILER_INTERNALS.md
 # Pinned to the local reference commit (c6333e5bc).
 gleam-core = { git = "https://github.com/gleam-lang/gleam", rev = "c6333e5bc" }
+src-span = { git = "https://github.com/gleam-lang/gleam", rev = "c6333e5bc" }
