@@ -1,6 +1,6 @@
 //! Rust implementation of `gleam/bytes_tree`.
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BytesTree {
     data: Vec<u8>,
 }

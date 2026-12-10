@@ -156,8 +156,9 @@ fn generate_custom_type(
     let field_publicity = if is_opaque { "" } else { publicity };
 
     // Gleam values are freely copyable, so generated types derive `Clone` (and
-    // `Debug`, for `io.debug`'s `T: Debug` generic).
-    out.push_line("#[derive(Clone, Debug)]");
+    // `Debug`, for `io.debug`'s `T: Debug` generic). Gleam's `==` is
+    // structural on every value, so they derive `PartialEq` too.
+    out.push_line("#[derive(Clone, Debug, PartialEq)]");
 
     let params = typed_params(&ty.typed_parameters);
     let generic = if params.is_empty() {

@@ -1,6 +1,6 @@
 //! Rust implementation of `gleam/string_tree`.
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StringTree {
     parts: Vec<String>,
 }
