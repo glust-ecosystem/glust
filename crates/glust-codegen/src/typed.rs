@@ -272,7 +272,18 @@ fn generate_constant(
             constant.name
         ));
     } else {
-        out.push_line(format!("{publicity}const {} = {code};", constant.name));
+        // Rust needs a `const`'s type written out: `pub const limit: i64 = 200i64;`.
+        let ty = rust_type(
+            &constant.type_,
+            &mut HashMap::new(),
+            false,
+            &ctx.current_module,
+            ctx,
+        )?;
+        out.push_line(format!(
+            "{publicity}const {}: {ty} = {code};",
+            constant.name
+        ));
     }
     Ok(())
 }
@@ -459,7 +470,8 @@ fn emit_statements(
                 }
                 let mut renderer = PatternRender::new(ctx);
                 let pattern = renderer.render(&assignment.pattern)?;
-                let value = expr_to_rust(&assignment.value, generics, ctx)?;
+                // `let t = a.title` must leave `a` whole for later use.
+                let value = bound_value(&assignment.value, generics, ctx)?;
                 if i == last {
                     // A `let` that ends a block evaluates to its value.
                     out.push_line("{");
@@ -514,7 +526,13 @@ fn emit_assert(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<()> {
-    let value = expr_to_rust(&assignment.value, generics, ctx)?;
+    // A list is matched by reference; anything else is moved into the
+    // `match`, so `let assert "x" = a.title` must not move out of `a`.
+    let value = if is_list_pattern(&assignment.pattern) {
+        expr_to_rust(&assignment.value, generics, ctx)?
+    } else {
+        bound_value(&assignment.value, generics, ctx)?
+    };
     let message = match &assignment.kind {
         AssignmentKind::Assert { message, .. } => message,
         _ => unreachable!("called for a non-assert assignment"),
@@ -770,6 +788,16 @@ fn expr_to_rust(
                     out.push_line("}");
                     Ok(out.finish_inline())
                 }
+                // `[]` alone leaves Rust nothing to infer its element type
+                // from (as in `rest != []`), so name it: `Vec::<String>::new()`.
+                None if items.is_empty() => {
+                    let mut known = generics.clone();
+                    default_unbound_to_unit(&expr.type_(), &mut known);
+                    match rust_type_params(&expr.type_(), &known, &ctx.current_module, ctx) {
+                        Ok(ty) => Ok(format!("<{ty}>::new()")),
+                        Err(_) => Ok("vec![]".to_string()),
+                    }
+                }
                 None => Ok(format!("vec![{}]", items.join(", "))),
             }
         }
@@ -997,6 +1025,21 @@ fn render_arg(
     owned_expr(&arg.value, generics, ctx)
 }
 
+/// The value of a `let`: a field read is cloned so the record stays whole
+/// (`let t = a.title`); anything else is moved as before.
+fn bound_value(
+    expr: &TypedExpr,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    match expr {
+        TypedExpr::RecordAccess { .. }
+        | TypedExpr::PositionalAccess { .. }
+        | TypedExpr::TupleIndex { .. } => owned_expr(expr, generics, ctx),
+        _ => expr_to_rust(expr, generics, ctx),
+    }
+}
+
 /// An expression whose value is moved into something new (a call argument,
 /// a list or tuple element). A non-Copy variable is cloned, because Gleam
 /// values are immutable and the variable may be used again, as in `[t, t]`.
@@ -1025,6 +1068,11 @@ fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
             !ctx.borrowed_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
         }
+        // `a.title` moves the field out of `a`, which Gleam may use again,
+        // as in `Artifact(..a, title: a.title)` or `f(a.title, a)`.
+        TypedExpr::RecordAccess { type_, .. }
+        | TypedExpr::PositionalAccess { type_, .. }
+        | TypedExpr::TupleIndex { type_, .. } => !type_is_copy(type_),
         _ => false,
     }
 }
@@ -1187,9 +1235,21 @@ fn binop_to_rust(
         return concatenate_to_rust(left, right, generics, ctx);
     }
 
-    let left = expr_to_rust(left, generics, ctx)?;
-    let right = expr_to_rust(right, generics, ctx)?;
+    let left = operand(expr_to_rust(left, generics, ctx)?);
+    let right = operand(expr_to_rust(right, generics, ctx)?);
     Ok(format!("{left} {} {right}", binop_symbol(operator)))
+}
+
+/// A Gleam block (`{ a && b } || c`) or `case` used as an operand is a Rust
+/// block or `match`. At the start of a statement Rust would end the
+/// expression there and read `|| c` as a closure, so parenthesise it.
+fn operand(code: String) -> String {
+    let trimmed = code.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with("match ") || trimmed.starts_with("if ") {
+        format!("({code})")
+    } else {
+        code
+    }
 }
 
 /// Flatten a nested `<>` chain into a single `format!` call. Every operand is
@@ -1242,7 +1302,13 @@ fn case_to_rust(
     }
 
     let mut out = Emitter::new();
-    let subject_code = expr_to_rust(subject, generics, ctx)?;
+    // A non-list subject is moved into the `match`, and the arms may use the
+    // variable again, so it is owned (a cloned variable).
+    let subject_code = if is_list_type(&subject.type_()) {
+        expr_to_rust(subject, generics, ctx)?
+    } else {
+        owned_expr(subject, generics, ctx)?
+    };
 
     // A `List` subject is matched with slice patterns (`[a, b]`), which Rust
     // only allows against a reference, so the subject is borrowed and the
@@ -1370,7 +1436,9 @@ fn case_multi_to_rust(
                 for clause in clauses {
                     collect_list_bindings(&clause.pattern[i], &mut borrowed);
                 }
-                expr_to_rust(s, generics, ctx)
+                // Owned like any tuple element: the arms may use the
+                // variable again, as in `case from, to { _, _ -> from != to }`.
+                owned_expr(s, generics, ctx)
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1464,7 +1532,10 @@ struct PatternRender<'a> {
 /// `matches!(binder.as_slice(), pattern)`, and matched again around the arm's
 /// body to bind its variables.
 struct Lift {
-    binder: String,
+    /// The expression the lifted pattern is matched against: a binder's
+    /// slice (`__l0.as_slice()`) or a string's remainder after a prefix
+    /// (`__s0.as_str().strip_prefix("~")`).
+    view: String,
     pattern: String,
     /// Statements that turn the pattern's bindings into the values the body
     /// expects (bit array bytes become `Int`s).
@@ -1499,10 +1570,10 @@ impl<'a> PatternRender<'a> {
             });
             Some(match inner {
                 Some(inner) => format!(
-                    "matches!({}.as_slice(), {} if {inner})",
-                    lift.binder, lift.pattern
+                    "matches!({}, {} if {inner})",
+                    lift.view, lift.pattern
                 ),
-                None => format!("matches!({}.as_slice(), {})", lift.binder, lift.pattern),
+                None => format!("matches!({}, {})", lift.view, lift.pattern),
             })
         })
     }
@@ -1512,8 +1583,8 @@ impl<'a> PatternRender<'a> {
     fn wrap(&self, body: String) -> String {
         self.lifts.iter().rev().fold(body, |body, lift| {
             format!(
-                "match {}.as_slice() {{ {} => {{ {}{body} }}, _ => unreachable!() }}",
-                lift.binder, lift.pattern, lift.prelude
+                "match {} {{ {} => {{ {}{body} }}, _ => unreachable!() }}",
+                lift.view, lift.pattern, lift.prelude
             )
         })
     }
@@ -1565,7 +1636,7 @@ impl<'a> PatternRender<'a> {
         // renders, and their binders are bound by this pattern.
         let slot = self.lifts.len();
         self.lifts.push(Lift {
-            binder: binder.clone(),
+            view: format!("{binder}.as_slice()"),
             pattern: String::new(),
             prelude: String::new(),
         });
@@ -1619,11 +1690,45 @@ impl<'a> PatternRender<'a> {
             }
         }
         self.lifts.push(Lift {
-            binder: binder.clone(),
+            view: format!("{binder}.as_slice()"),
             pattern: format!("[{}]", items.join(", ")),
             prelude,
         });
         Ok(binder)
+    }
+
+    /// A string prefix pattern `"~" as p <> rest` binds the subject to a
+    /// fresh `__sN` and matches `__sN.as_str().strip_prefix("~")` against
+    /// `Some(__str_rest)`; the body starts with `let rest =
+    /// __str_rest.to_string();` and `let p = String::from("~");`.
+    fn lift_string_prefix(
+        &mut self,
+        prefix_name: Option<&str>,
+        prefix: &str,
+        rest: &gleam_core::ast::AssignName,
+    ) -> String {
+        let binder = format!("__s{}", self.counter);
+        self.counter += 1;
+        let lit = escape_string(prefix);
+        let mut prelude = String::new();
+        let pattern = match rest {
+            gleam_core::ast::AssignName::Variable(name) => {
+                let name = crate::rust_ident(name);
+                prelude.push_str(&format!("let {name} = __str_{name}.to_string(); "));
+                format!("Some(__str_{name})")
+            }
+            gleam_core::ast::AssignName::Discard(_) => "Some(_)".to_string(),
+        };
+        if let Some(name) = prefix_name {
+            let name = crate::rust_ident(name);
+            prelude.push_str(&format!("let {name} = String::from({lit}); "));
+        }
+        self.lifts.push(Lift {
+            view: format!("{binder}.as_str().strip_prefix({lit})"),
+            pattern,
+            prelude,
+        });
+        binder
     }
 
     fn fresh_list_binder(&mut self) -> String {
@@ -1667,6 +1772,16 @@ impl<'a> PatternRender<'a> {
                 self.lift(binder, pattern)
             }
             Pattern::BitArray { segments, .. } => self.lift_bit_array(segments),
+            Pattern::StringPrefix {
+                left_side_assignment,
+                left_side_string,
+                right_side_assignment,
+                ..
+            } => Ok(self.lift_string_prefix(
+                left_side_assignment.as_ref().map(|(name, _)| name.as_str()),
+                left_side_string,
+                right_side_assignment,
+            )),
             Pattern::Constructor {
                 name,
                 arguments,
@@ -1902,6 +2017,20 @@ fn constant_to_rust(constant: &Constant<Arc<Type>>, ctx: &Context) -> Result<Str
                 .map(|element| constant_to_rust(element, ctx))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
+        }
+        Constant::List {
+            elements,
+            tail: None,
+            type_,
+            ..
+        } if elements.is_empty() => {
+            // As for the expression `[]`: name the element type.
+            let mut known = HashMap::new();
+            default_unbound_to_unit(type_, &mut known);
+            match rust_type_params(type_, &known, &ctx.current_module, ctx) {
+                Ok(ty) => Ok(format!("<{ty}>::new()")),
+                Err(_) => Ok("vec![]".to_string()),
+            }
         }
         Constant::List { elements, tail, .. } => {
             let items = elements
@@ -2409,12 +2538,68 @@ mod tests {
     }
 
     #[test]
+    fn string_prefix_patterns_strip_the_prefix() {
+        let code = compile(
+            "pub fn f(s: String) -> String {\n  case s {\n    \"~\" as p <> rest -> p <> rest\n    _ -> s\n  }\n}\n",
+        );
+        assert!(code.contains(".as_str().strip_prefix(\"~\")"), "{code}");
+        assert!(code.contains("let rest = __str_rest.to_string();"), "{code}");
+        assert!(code.contains("let p = String::from(\"~\");"), "{code}");
+    }
+
+    #[test]
+    fn field_reads_are_cloned_when_moved() {
+        let code = compile(
+            "pub type A {\n  A(t: String)\n}\n\nfn g(t: String, a: A) -> String {\n  t\n}\n\npub fn f(a: A) -> String {\n  g(a.t, a)\n}\n",
+        );
+        assert!(code.contains("g(a.t.clone(), a.clone())"), "{code}");
+    }
+
+    #[test]
+    fn case_subjects_stay_usable_in_arms() {
+        let code = compile(
+            "pub fn f(a: String, b: String) -> Bool {\n  case a, b {\n    _, _ -> a != b\n  }\n}\n",
+        );
+        assert!(code.contains("match (a.clone(), b.clone())"), "{code}");
+    }
+
+    #[test]
+    fn block_operands_are_parenthesised() {
+        let code = compile("pub fn f(y: Int) -> Bool {\n  { y % 4 == 0 && y % 100 != 0 } || y % 400 == 0\n}\n");
+        assert!(code.contains("({"), "{code}");
+    }
+
+    #[test]
+    fn constants_have_their_type_written_out() {
+        let code = compile("pub const limit = 200\n");
+        assert!(code.contains("pub const limit: i64 = 200i64;"), "{code}");
+    }
+
+    #[test]
+    fn empty_lists_name_their_element_type() {
+        let code = compile(
+            "pub fn f(xs: List(String)) -> Bool {\n  case xs {\n    [_, ..rest] if rest != [] -> True\n    _ -> xs != []\n  }\n}\n",
+        );
+        assert!(code.contains("<Vec<String>>::new()"), "{code}");
+        assert!(!code.contains("vec![]"), "{code}");
+    }
+
+    #[test]
+    fn let_bindings_of_fields_leave_the_record_whole() {
+        let code = compile(
+            "pub type A {\n  A(t: String)\n}\n\npub fn f(a: A) -> A {\n  let t = a.t\n  let assert \"x\" = a.t\n  a\n}\n",
+        );
+        assert!(code.contains("let t = a.t.clone();"), "{code}");
+        assert!(code.contains("match a.t.clone()"), "{code}");
+    }
+
+    #[test]
     fn renders_record_update() {
         let code = compile(
             "pub type User {\n  User(name: String, age: Int)\n}\n\npub fn birthday(user: User) -> User {\n  User(..user, age: user.age + 1)\n}\n",
         );
         assert!(
-            code.contains("User { name: user.name, age: user.age + 1i64 }"),
+            code.contains("User { name: user.name.clone(), age: user.age + 1i64 }"),
             "{code}"
         );
     }
