@@ -8,7 +8,7 @@ pub fn print(s: String) {
     print!("{s}");
 }
 
-pub fn debug<T: std::fmt::Debug>(term: T, label: String) -> T {
-    eprintln!("{label}: {term:?}");
+pub fn debug<T: std::fmt::Debug>(term: T) -> T {
+    eprintln!("{term:?}");
     term
 }

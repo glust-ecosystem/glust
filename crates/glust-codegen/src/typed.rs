@@ -743,12 +743,12 @@ fn expr_to_rust(
         TypedExpr::List { elements, tail, .. } => {
             let items = elements
                 .iter()
-                .map(|e| expr_to_rust(e, generics, ctx))
+                .map(|e| owned_expr(e, generics, ctx))
                 .collect::<Result<Vec<_>>>()?;
             match tail {
                 // `[1, 2, ..rest]` cons the tail onto the built list.
                 Some(tail) => {
-                    let rest = expr_to_rust(tail, generics, ctx)?;
+                    let rest = owned_expr(tail, generics, ctx)?;
                     let mut out = Emitter::new();
                     out.push_line("{");
                     {
@@ -807,7 +807,7 @@ fn expr_to_rust(
         TypedExpr::Tuple { elements, .. } => {
             let items = elements
                 .iter()
-                .map(|e| expr_to_rust(e, generics, ctx))
+                .map(|e| owned_expr(e, generics, ctx))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!("({})", items.join(", ")))
         }
@@ -889,11 +889,14 @@ fn expr_to_rust(
             Ok(format!("-({})", expr_to_rust(value, generics, ctx)?))
         }
         TypedExpr::BitArray { segments, .. } => {
-            let items = segments
+            let parts = segments
                 .iter()
-                .map(|seg| expr_to_rust(&seg.value, generics, ctx))
+                .map(|seg| {
+                    let kind = bit_segment_kind(&seg.options)?;
+                    Ok((expr_to_rust(&seg.value, generics, ctx)?, kind))
+                })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!("vec![{}]", items.join(", ")))
+            Ok(render_bit_array(&parts))
         }
         TypedExpr::Invalid { .. } => {
             bail!("invalid expression should never reach code generation")
@@ -975,8 +978,19 @@ fn render_arg(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
-    let code = expr_to_rust(&arg.value, generics, ctx)?;
-    if arg_needs_clone(&arg.value, ctx) {
+    owned_expr(&arg.value, generics, ctx)
+}
+
+/// An expression whose value is moved into something new (a call argument,
+/// a list or tuple element). A non-Copy variable is cloned, because Gleam
+/// values are immutable and the variable may be used again, as in `[t, t]`.
+fn owned_expr(
+    expr: &TypedExpr,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let code = expr_to_rust(expr, generics, ctx)?;
+    if arg_needs_clone(expr, ctx) {
         Ok(format!("{code}.clone()"))
     } else {
         Ok(code)
@@ -1731,11 +1745,14 @@ fn constant_to_rust(constant: &Constant<Arc<Type>>, ctx: &Context) -> Result<Str
             Ok(format!("vec![{}]{rest}", items.join(", ")))
         }
         Constant::BitArray { segments, .. } => {
-            let items = segments
+            let parts = segments
                 .iter()
-                .map(|seg| constant_to_rust(&seg.value, ctx))
+                .map(|seg| {
+                    let kind = bit_segment_kind(&seg.options)?;
+                    Ok((constant_to_rust(&seg.value, ctx)?, kind))
+                })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!("vec![{}]", items.join(", ")))
+            Ok(render_bit_array(&parts))
         }
         Constant::RecordUpdate { .. } => bail!("record update constants are not supported yet"),
         Constant::BinaryOperator { .. } => bail!("binary operator constants are not supported yet"),
@@ -2251,7 +2268,20 @@ mod tests {
     fn list_cons_appends_tail() {
         let code = compile("pub fn cons(x: Int, xs: List(Int)) -> List(Int) {\n  [x, ..xs]\n}\n");
         assert!(code.contains("let mut __cons = vec![x];"), "{code}");
-        assert!(code.contains("__cons.extend(xs);"), "{code}");
+        assert!(code.contains("__cons.extend(xs.clone());"), "{code}");
+    }
+
+    #[test]
+    fn variables_in_lists_and_tuples_are_cloned() {
+        let code = compile("pub fn twice(s: String) -> #(List(String), String) {\n  #([s, s], s)\n}\n");
+        assert!(code.contains("vec![s.clone(), s.clone()]"), "{code}");
+    }
+
+    #[test]
+    fn bit_array_literals_are_bytes() {
+        let code = compile("pub fn b(n: String) -> BitArray {\n  <<1, n:utf8>>\n}\n");
+        assert!(code.contains("__bits.push((1i64) as u8);"), "{code}");
+        assert!(code.contains("__bits.extend_from_slice((n).as_bytes());"), "{code}");
     }
 
     #[test]
@@ -2307,4 +2337,47 @@ mod tests {
         let code = compile("pub fn nl() -> String {\n  \"a\\nb\\t\\\"q\\\"\"\n}\n");
         assert!(code.contains("\"a\\nb\\t\\\"q\\\"\".to_string()"), "{code}");
     }
+}
+
+/// How one bit array segment becomes bytes. `BitArray` is `Vec<u8>`.
+#[derive(Clone, Copy, PartialEq)]
+enum BitSegment {
+    /// An `Int` with the default size of 8 bits: one byte.
+    Byte,
+    /// A `String` with `utf8`: its UTF-8 bytes.
+    Utf8,
+    /// A `BitArray` with `bytes` or `bits`: its bytes.
+    Bytes,
+}
+
+fn bit_segment_kind<V>(options: &[gleam_core::ast::BitArrayOption<V>]) -> Result<BitSegment> {
+    use gleam_core::ast::BitArrayOption;
+    match options {
+        [] | [BitArrayOption::Int { .. }] => Ok(BitSegment::Byte),
+        [BitArrayOption::Utf8 { .. }] => Ok(BitSegment::Utf8),
+        [BitArrayOption::Bytes { .. }] | [BitArrayOption::Bits { .. }] => Ok(BitSegment::Bytes),
+        _ => bail!(
+            "bit array segments with size, float, utf16, utf32 or endianness options are not supported yet"
+        ),
+    }
+}
+
+fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
+    if parts.iter().all(|(_, kind)| *kind == BitSegment::Byte) {
+        let items = parts
+            .iter()
+            .map(|(value, _)| format!("({value}) as u8"))
+            .collect::<Vec<_>>();
+        return format!("vec![{}]", items.join(", "));
+    }
+    let mut out = String::from("{ let mut __bits: Vec<u8> = Vec::new(); ");
+    for (value, kind) in parts {
+        match kind {
+            BitSegment::Byte => out.push_str(&format!("__bits.push(({value}) as u8); ")),
+            BitSegment::Utf8 => out.push_str(&format!("__bits.extend_from_slice(({value}).as_bytes()); ")),
+            BitSegment::Bytes => out.push_str(&format!("__bits.extend_from_slice(&({value})); ")),
+        }
+    }
+    out.push_str("__bits }");
+    out
 }

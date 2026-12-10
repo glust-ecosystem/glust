@@ -44,3 +44,37 @@ impl Default for BytesTree {
         Self::new()
     }
 }
+
+// Free functions: generated code calls `gleam_bytes_tree::<name>(...)`.
+
+pub fn new() -> BytesTree {
+    BytesTree::new()
+}
+
+pub fn from_bit_array(bits: Vec<u8>) -> BytesTree {
+    BytesTree::from_bit_array(bits)
+}
+
+pub fn append(tree: BytesTree, suffix: Vec<u8>) -> BytesTree {
+    tree.append(BytesTree::from_bit_array(suffix))
+}
+
+pub fn append_tree(tree: BytesTree, suffix: BytesTree) -> BytesTree {
+    tree.append(suffix)
+}
+
+pub fn prepend(tree: BytesTree, prefix: Vec<u8>) -> BytesTree {
+    tree.prepend(BytesTree::from_bit_array(prefix))
+}
+
+pub fn prepend_tree(tree: BytesTree, prefix: BytesTree) -> BytesTree {
+    tree.prepend(prefix)
+}
+
+pub fn to_bit_array(tree: BytesTree) -> Vec<u8> {
+    tree.to_bit_array()
+}
+
+pub fn byte_size(tree: BytesTree) -> i64 {
+    tree.byte_size()
+}

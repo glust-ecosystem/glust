@@ -131,9 +131,11 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     fs::create_dir_all(&src_dir).context("create build src directory")?;
 
     // Cargo.toml
+    // `--path .` has no file name; use the folder's real name.
     let name = root
-        .file_name()
-        .map(|n| n.to_string())
+        .canonicalize_utf8()
+        .ok()
+        .and_then(|path| path.file_name().map(|n| n.to_string()))
         .unwrap_or_else(|| "glust_package".to_string())
         .replace(['-', ' '], "_");
 

@@ -65,3 +65,53 @@ impl Default for StringTree {
         Self::new()
     }
 }
+
+// Free functions: generated code calls `gleam_string_tree::<name>(...)`.
+
+pub fn new() -> StringTree {
+    StringTree::new()
+}
+
+pub fn from_string(string: String) -> StringTree {
+    StringTree::from_string(string)
+}
+
+pub fn from_strings(strings: Vec<String>) -> StringTree {
+    StringTree { parts: strings }
+}
+
+pub fn append(tree: StringTree, suffix: String) -> StringTree {
+    tree.append(StringTree::from_string(suffix))
+}
+
+pub fn append_tree(tree: StringTree, suffix: StringTree) -> StringTree {
+    tree.append(suffix)
+}
+
+pub fn prepend(tree: StringTree, prefix: String) -> StringTree {
+    tree.prepend(StringTree::from_string(prefix))
+}
+
+pub fn prepend_tree(tree: StringTree, prefix: StringTree) -> StringTree {
+    tree.prepend(prefix)
+}
+
+pub fn to_string(tree: StringTree) -> String {
+    tree.to_string()
+}
+
+pub fn byte_size(tree: StringTree) -> i64 {
+    tree.byte_size()
+}
+
+pub fn concat(trees: Vec<StringTree>) -> StringTree {
+    StringTree::concat(trees)
+}
+
+pub fn join(trees: Vec<StringTree>, with: String) -> StringTree {
+    StringTree::join(trees, with)
+}
+
+pub fn is_empty(tree: StringTree) -> bool {
+    tree.byte_size() == 0
+}

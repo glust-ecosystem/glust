@@ -80,3 +80,15 @@ pub fn substring(string: String, start: i64, end: i64) -> String {
     }
     chars[start..end].iter().collect()
 }
+
+pub fn join(strings: Vec<String>, with: String) -> String {
+    strings.join(&with)
+}
+
+pub fn compare(a: String, b: String) -> crate::gleam_order::Order {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => crate::gleam_order::Order::Lt,
+        std::cmp::Ordering::Equal => crate::gleam_order::Order::Eq,
+        std::cmp::Ordering::Greater => crate::gleam_order::Order::Gt,
+    }
+}

@@ -1,3 +1,4 @@
+import gleam/order.{type Order}
 import gleam/list
 import gleam/option.{type Option, Some, None}
 
@@ -66,5 +67,12 @@ pub fn at(string: String, index: Int) -> Option(String) {
 }
 
 pub fn substring(string: String, start: Int, end: Int) -> String {
+  todo
+}
+pub fn join(strings: List(String), with separator: String) -> String {
+  todo
+}
+
+pub fn compare(a: String, b: String) -> Order {
   todo
 }

@@ -6,6 +6,6 @@ pub fn print(s: String) -> Nil {
   todo
 }
 
-pub fn debug(term: a, label: String) -> a {
+pub fn debug(term: a) -> a {
   todo
 }

@@ -1,3 +1,5 @@
+import gleam/order.{type Order}
+
 pub fn add(a: Int, b: Int) -> Int {
   a + b
 }
@@ -40,4 +42,24 @@ pub fn max(a: Int, b: Int) -> Int {
     True -> a
     False -> b
   }
+}
+
+pub fn parse(string: String) -> Result(Int, Nil) {
+  todo
+}
+
+pub fn compare(a: Int, with b: Int) -> Order {
+  todo
+}
+
+pub fn absolute_value(x: Int) -> Int {
+  todo
+}
+
+pub fn clamp(x: Int, min min_bound: Int, max max_bound: Int) -> Int {
+  todo
+}
+
+pub fn to_float(x: Int) -> Float {
+  todo
 }

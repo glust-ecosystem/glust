@@ -60,7 +60,7 @@ pub fn clamp(x: i64, from: i64, to: i64) -> i64 {
     x.max(from).min(to)
 }
 
-pub fn parse(string: &str) -> Result<i64, ()> {
+pub fn parse(string: String) -> Result<i64, ()> {
     string.parse().map_err(|_| ())
 }
 

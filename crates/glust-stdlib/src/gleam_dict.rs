@@ -110,3 +110,39 @@ pub fn all<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(K, V) -> bool) -> bool {
 pub fn singleton<K, V>(key: K, value: V) -> Vec<(K, V)> {
     vec![(key, value)]
 }
+
+pub fn update<K: PartialEq, V>(
+    mut dict: Vec<(K, V)>,
+    key: K,
+    with: impl Fn(Result<V, ()>) -> V,
+) -> Vec<(K, V)> {
+    match dict.iter().position(|(k, _)| *k == key) {
+        Some(pos) => {
+            let (k, v) = dict.remove(pos);
+            let new = with(Ok(v));
+            dict.insert(pos, (k, new));
+        }
+        None => {
+            let new = with(Err(()));
+            dict.push((key, new));
+        }
+    }
+    dict
+}
+
+pub fn combine<K: PartialEq, V>(
+    mut dict: Vec<(K, V)>,
+    other: Vec<(K, V)>,
+    with: impl Fn(V, V) -> V,
+) -> Vec<(K, V)> {
+    for (k, v) in other {
+        match dict.iter().position(|(dk, _)| *dk == k) {
+            Some(pos) => {
+                let (dk, dv) = dict.remove(pos);
+                dict.insert(pos, (dk, with(dv, v)));
+            }
+            None => dict.push((k, v)),
+        }
+    }
+    dict
+}

@@ -60,7 +60,7 @@ pub fn fold(
   todo
 }
 
-pub fn map(dict: Dict(key, value), fun: fn(key, value) -> b) -> Dict(key, b) {
+pub fn map_values(in dict: Dict(key, value), with fun: fn(key, value) -> b) -> Dict(key, b) {
   todo
 }
 
@@ -88,18 +88,14 @@ pub fn all(dict: Dict(key, value), predicate: fn(key, value) -> Bool) -> Bool {
   todo
 }
 
-pub fn combine(a: Dict(key, value), b: Dict(key, value)) -> Dict(key, value) {
+pub fn combine(
+  dict: Dict(key, value),
+  other: Dict(key, value),
+  with fun: fn(value, value) -> value,
+) -> Dict(key, value) {
   todo
 }
 
 pub fn singleton(key: key, value: value) -> Dict(key, value) {
-  todo
-}
-
-pub fn push() -> Dict(key, value) {
-  todo
-}
-
-pub fn fetch(from: Dict(key, value), get: fn(key) -> result) -> Dict(key, result) {
   todo
 }
