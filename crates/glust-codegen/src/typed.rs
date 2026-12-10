@@ -659,6 +659,10 @@ fn expr_to_rust(
                 }
             } else if let Some(path) = imported_record_path(name, constructor, ctx) {
                 Ok(path)
+            } else if ctx.captured_bindings.borrow().contains(name.as_str())
+                && !type_is_copy(&constructor.type_)
+            {
+                Ok(format!("{}.clone()", var_to_rust(name, ctx)))
             } else {
                 Ok(var_to_rust(name, ctx))
             }
@@ -753,10 +757,18 @@ fn expr_to_rust(
             for name in &unborrowed {
                 ctx.borrowed_bindings.borrow_mut().remove(name.as_str());
             }
+            let newly_captured: Vec<_> = captures
+                .iter()
+                .filter(|(name, _)| ctx.captured_bindings.borrow_mut().insert(name.to_string()))
+                .map(|(name, _)| name.to_string())
+                .collect();
             let result = {
                 let _indent = out.indent();
                 emit_statements(&mut out, body, generics, ctx)
             };
+            for name in &newly_captured {
+                ctx.captured_bindings.borrow_mut().remove(name.as_str());
+            }
             for name in &unborrowed {
                 ctx.borrowed_bindings.borrow_mut().insert(name.clone());
             }
@@ -2591,6 +2603,14 @@ mod tests {
         );
         assert!(code.contains("let t = a.t.clone();"), "{code}");
         assert!(code.contains("match a.t.clone()"), "{code}");
+    }
+
+    #[test]
+    fn closures_may_return_a_capture_many_times() {
+        let code = compile(
+            "fn twice(f: fn(Int) -> String) -> String {\n  f(1) <> f(2)\n}\n\npub fn f(s: String) -> String {\n  twice(fn(_) { s })\n}\n",
+        );
+        assert!(code.contains("s.clone()\n"), "{code}");
     }
 
     #[test]

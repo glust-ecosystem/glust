@@ -36,6 +36,10 @@ pub(crate) struct Context {
     /// bindings are Rust references and must be dereferenced (Copy types) or
     /// cloned (everything else) on use.
     pub(crate) borrowed_bindings: std::cell::RefCell<HashSet<String>>,
+    /// Variables a closure captured, while its body is rendered. The closure
+    /// owns them and may run many times (`Fn`), so a use that would move one
+    /// out (`fn(_) { fixed }`) clones it instead.
+    pub(crate) captured_bindings: std::cell::RefCell<HashSet<String>>,
     /// Routing for `@external(erlang, MODULE, FN)` bindings whose `MODULE`
     /// names neither `std` nor a `ports_*` port. Maps the Gleam-side module
     /// string to the crate-local port module that implements it
@@ -68,6 +72,7 @@ impl Context {
             current_module: String::new(),
             interfaces: HashMap::new(),
             borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
+            captured_bindings: std::cell::RefCell::new(HashSet::new()),
             external_routing: HashMap::new(),
         };
 
@@ -103,6 +108,7 @@ impl Context {
             current_module: module_name.to_string(),
             interfaces: interfaces.clone(),
             borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
+            captured_bindings: std::cell::RefCell::new(HashSet::new()),
             external_routing: HashMap::new(),
         };
 
