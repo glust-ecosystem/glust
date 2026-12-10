@@ -934,9 +934,15 @@ fn render_call(
             if matches!(name.as_str(), "Ok" | "Error") {
                 if let Type::Named { arguments, .. } = call_type {
                     if arguments.len() == 2 {
+                        // A side that nothing constrains (`Error(e)` whose
+                        // `Ok` type is never used) can be any type: use `()`.
+                        let mut known = generics.clone();
+                        for argument in arguments.iter() {
+                            default_unbound_to_unit(argument, &mut known);
+                        }
                         let tys: Result<Vec<String>> = arguments
                             .iter()
-                            .map(|a| rust_type_params(a, generics, &ctx.current_module, ctx))
+                            .map(|a| rust_type_params(a, &known, &ctx.current_module, ctx))
                             .collect();
                         if let Ok(tys) = tys {
                             return Ok(format!(
@@ -2097,6 +2103,39 @@ fn rust_type(
 
 /// Render a `Type` using a pre-computed generic map (custom type definitions
 /// and constants), without allocating new generic letters.
+/// Map every unbound type variable in `ty` that has no name yet to `()`.
+/// After inference an unbound variable is one nothing constrains, so any
+/// type is correct; Rust still needs one.
+fn default_unbound_to_unit(ty: &Type, generics: &mut HashMap<u64, String>) {
+    match ty {
+        Type::Named { arguments, .. } => {
+            for argument in arguments.iter() {
+                default_unbound_to_unit(argument, generics);
+            }
+        }
+        Type::Fn {
+            arguments, return_, ..
+        } => {
+            for argument in arguments.iter() {
+                default_unbound_to_unit(argument, generics);
+            }
+            default_unbound_to_unit(return_, generics);
+        }
+        Type::Tuple { elements, .. } => {
+            for element in elements.iter() {
+                default_unbound_to_unit(element, generics);
+            }
+        }
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Unbound { id } => {
+                generics.entry(*id).or_insert_with(|| "()".to_string());
+            }
+            TypeVar::Generic { .. } => {}
+            TypeVar::Link { type_ } => default_unbound_to_unit(type_, generics),
+        },
+    }
+}
+
 fn rust_type_params(
     ty: &Type,
     generics: &HashMap<u64, String>,
@@ -2424,6 +2463,14 @@ mod tests {
             code.contains("_ => unreachable!(\"the case is exhaustive\"),"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn unconstrained_result_side_is_unit() {
+        let code = compile(
+            "pub fn run(f: fn() -> Result(a, Int)) -> Bool {\n  case f() {\n    Ok(_) -> True\n    Error(_) -> False\n  }\n}\n\npub fn never_ok() -> Bool {\n  run(fn() { Error(1) })\n}\n",
+        );
+        assert!(code.contains("Err::<(), i64>(1i64)"), "{code}");
     }
 
     #[test]
