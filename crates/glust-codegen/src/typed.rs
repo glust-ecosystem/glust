@@ -1466,6 +1466,9 @@ struct PatternRender<'a> {
 struct Lift {
     binder: String,
     pattern: String,
+    /// Statements that turn the pattern's bindings into the values the body
+    /// expects (bit array bytes become `Int`s).
+    prelude: String,
 }
 
 impl<'a> PatternRender<'a> {
@@ -1489,6 +1492,11 @@ impl<'a> PatternRender<'a> {
         let innermost: Vec<String> = self.guards.iter().cloned().chain(extra).collect();
         let innermost = (!innermost.is_empty()).then(|| innermost.join(" && "));
         self.lifts.iter().rev().fold(innermost, |inner, lift| {
+            // Checks inside see the converted bindings (bit array bytes).
+            let inner = inner.map(|inner| match lift.prelude.as_str() {
+                "" => inner,
+                prelude => format!("{{ {prelude}{inner} }}"),
+            });
             Some(match inner {
                 Some(inner) => format!(
                     "matches!({}.as_slice(), {} if {inner})",
@@ -1504,8 +1512,8 @@ impl<'a> PatternRender<'a> {
     fn wrap(&self, body: String) -> String {
         self.lifts.iter().rev().fold(body, |body, lift| {
             format!(
-                "match {}.as_slice() {{ {} => {{ {body} }}, _ => unreachable!() }}",
-                lift.binder, lift.pattern
+                "match {}.as_slice() {{ {} => {{ {}{body} }}, _ => unreachable!() }}",
+                lift.binder, lift.pattern, lift.prelude
             )
         })
     }
@@ -1559,8 +1567,62 @@ impl<'a> PatternRender<'a> {
         self.lifts.push(Lift {
             binder: binder.clone(),
             pattern: String::new(),
+            prelude: String::new(),
         });
         self.lifts[slot].pattern = self.render_slice(pattern)?;
+        Ok(binder)
+    }
+
+    /// A bit array pattern is a byte slice pattern on a lifted binder:
+    /// `<<1, x, rest:bytes>>` checks `[1u8, __byte_x, __bytes_rest @ ..]`
+    /// and starts the body with `let x = *__byte_x as i64;` and
+    /// `let rest = __bytes_rest.to_vec();`.
+    fn lift_bit_array(
+        &mut self,
+        segments: &[gleam_core::ast::BitArraySegment<Pattern<Arc<Type>>, Arc<Type>>],
+    ) -> Result<String> {
+        let binder = format!("__b{}", self.counter);
+        self.counter += 1;
+        let mut items = Vec::new();
+        let mut prelude = String::new();
+        let last = segments.len().saturating_sub(1);
+        for (i, segment) in segments.iter().enumerate() {
+            let unsupported = || {
+                anyhow::anyhow!(
+                    "this bit array pattern segment is not supported yet (only bytes, \
+                     utf8 string literals and a final `:bytes` or `:bits` rest)"
+                )
+            };
+            match (bit_segment_kind(&segment.options)?, segment.value.as_ref()) {
+                (BitSegment::Byte, Pattern::Int { int_value, .. }) => {
+                    let byte = u8::try_from(int_value).map_err(|_| unsupported())?;
+                    items.push(format!("{byte}u8"));
+                }
+                (BitSegment::Byte, Pattern::Variable { name, .. }) => {
+                    let name = crate::rust_ident(name);
+                    items.push(format!("__byte_{name}"));
+                    prelude.push_str(&format!("let {name} = *__byte_{name} as i64; "));
+                }
+                (BitSegment::Byte, Pattern::Discard { .. }) => items.push("_".to_string()),
+                (BitSegment::Utf8, Pattern::String { value, .. }) if !value.contains('\\') => {
+                    items.extend(value.bytes().map(|b| format!("{b}u8")));
+                }
+                (BitSegment::Bytes, Pattern::Variable { name, .. }) if i == last => {
+                    let name = crate::rust_ident(name);
+                    items.push(format!("__bytes_{name} @ .."));
+                    prelude.push_str(&format!("let {name} = __bytes_{name}.to_vec(); "));
+                }
+                (BitSegment::Bytes, Pattern::Discard { .. }) if i == last => {
+                    items.push("..".to_string())
+                }
+                _ => return Err(unsupported()),
+            }
+        }
+        self.lifts.push(Lift {
+            binder: binder.clone(),
+            pattern: format!("[{}]", items.join(", ")),
+            prelude,
+        });
         Ok(binder)
     }
 
@@ -1604,13 +1666,7 @@ impl<'a> PatternRender<'a> {
                 let binder = self.fresh_list_binder();
                 self.lift(binder, pattern)
             }
-            Pattern::BitArray { segments, .. } => {
-                let items = segments
-                    .iter()
-                    .map(|seg| self.render(&seg.value))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(format!("vec![{}]", items.join(", ")))
-            }
+            Pattern::BitArray { segments, .. } => self.lift_bit_array(segments),
             Pattern::Constructor {
                 name,
                 arguments,
@@ -1751,11 +1807,7 @@ fn collect_all_vars(pattern: &Pattern<Arc<Type>>, out: &mut Vec<String>) {
                 collect_all_vars(&arg.value, out);
             }
         }
-        Pattern::BitArray { segments, .. } => {
-            for seg in segments {
-                collect_all_vars(&seg.value, out);
-            }
-        }
+        // Bit array bindings are owned values (see `lift_bit_array`).
         _ => {}
     }
 }
@@ -2471,6 +2523,18 @@ mod tests {
             "pub fn run(f: fn() -> Result(a, Int)) -> Bool {\n  case f() {\n    Ok(_) -> True\n    Error(_) -> False\n  }\n}\n\npub fn never_ok() -> Bool {\n  run(fn() { Error(1) })\n}\n",
         );
         assert!(code.contains("Err::<(), i64>(1i64)"), "{code}");
+    }
+
+    #[test]
+    fn bit_array_patterns_are_byte_slices() {
+        let code = compile(
+            "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<1, x, rest:bytes>> if x > 2 -> x\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(
+            code.contains("matches!(__b0.as_slice(), [1u8, __byte_x, __bytes_rest @ ..] if { let x = *__byte_x as i64; let rest = __bytes_rest.to_vec(); x > 2i64 })"),
+            "{code}"
+        );
+        assert!(code.contains("let x = *__byte_x as i64;"), "{code}");
     }
 
     #[test]
