@@ -701,11 +701,44 @@ fn binop_to_rust(
 
     let left = expr_to_rust_ctx(left, false, ctx)?;
     let right = expr_to_rust_ctx(right, false, ctx)?;
-    let symbol = binop_symbol(operator);
+    Ok(binop_code(operator, &left, &right))
+}
 
-    // Division and remainder on Int must be careful with Gleam semantics,
-    // but for the Milestone 1 subset `a / b` maps directly.
-    Ok(format!("{left} {symbol} {right}"))
+/// Rust code for a binary operator on two rendered operands. Gleam defines
+/// division and remainder by zero: `x / 0`, `x % 0` and `x /. 0.0` are all
+/// zero, where Rust would panic or give infinity. Those three get a check,
+/// unless the divisor is a literal that cannot be zero (or -1, whose integer
+/// division can overflow). The tuple keeps Gleam's left-to-right evaluation.
+/// The check is a block; a caller that uses it as an operand wraps it in
+/// parentheses (`operand`).
+pub(crate) fn binop_code(operator: &BinOp, left: &str, right: &str) -> String {
+    let safe_int_divisor = || {
+        let digits = right.trim_end_matches("i64").replace('_', "");
+        digits.parse::<i64>().is_ok_and(|n| n != 0 && n != -1)
+    };
+    let safe_float_divisor = || {
+        let digits = right.replace('_', "");
+        digits.parse::<f64>().is_ok_and(|n| n != 0.0)
+    };
+    match operator {
+        BinOp::Concatenate => format!("format!(\"{{}}{{}}\", {left}, {right})"),
+        BinOp::DivInt | BinOp::RemainderInt if !safe_int_divisor() => {
+            let method = if matches!(operator, BinOp::DivInt) {
+                "wrapping_div"
+            } else {
+                "wrapping_rem"
+            };
+            format!(
+                "{{ let (__n, __d): (i64, i64) = ({left}, {right}); \
+                 if __d == 0 {{ 0 }} else {{ __n.{method}(__d) }} }}"
+            )
+        }
+        BinOp::DivFloat if !safe_float_divisor() => format!(
+            "{{ let (__n, __d): (f64, f64) = ({left}, {right}); \
+             if __d == 0.0 {{ 0.0 }} else {{ __n / __d }} }}"
+        ),
+        _ => format!("{left} {} {right}", binop_symbol(operator)),
+    }
 }
 
 pub(crate) fn binop_symbol(operator: &BinOp) -> &'static str {
@@ -957,7 +990,7 @@ fn guard_to_rust(guard: &gleam_core::ast::ClauseGuard<()>, ctx: &Context) -> Res
         } => {
             let left = guard_to_rust(left, ctx)?;
             let right = guard_to_rust(right, ctx)?;
-            Ok(format!("{left} {} {right}", binop_symbol(operator)))
+            Ok(binop_code(operator, &left, &right))
         }
         ClauseGuard::Constant(constant) => constant_to_rust(constant, ctx),
         ClauseGuard::TupleIndex { index, tuple, .. } => {

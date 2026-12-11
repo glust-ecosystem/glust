@@ -16,7 +16,7 @@ use gleam_core::ast::{
 };
 use gleam_core::type_::{Type, TypeVar};
 
-use crate::{binop_symbol, escape_string, rust_visibility, var_to_rust, ConstructorRef, Context, Emitter};
+use crate::{binop_code, escape_string, rust_visibility, var_to_rust, ConstructorRef, Context, Emitter};
 
 /// Generate Rust source for a fully typed Gleam module.
 ///
@@ -263,8 +263,11 @@ fn generate_constant(
 ) -> Result<()> {
     let publicity = rust_visibility(constant.publicity);
 
-    // Gleam constants are lower case by the language's own rules.
-    out.push_line("#[allow(non_upper_case_globals)]");
+    // Gleam constants are lower case by the language's own rules. The typer
+    // copies a constant's value into each guard that uses it, so a private
+    // constant may have no Rust use left; Gleam already warns about truly
+    // unused ones.
+    out.push_line("#[allow(non_upper_case_globals, dead_code)]");
     match constant_form(&constant.value) {
         // Gleam strings are immutable and `const` cannot own a `String` in
         // Rust, so a String constant becomes a `&'static str`.
@@ -329,6 +332,11 @@ enum ConstantForm {
 fn constant_form(literal: &Constant<Arc<Type>>) -> ConstantForm {
     if matches!(literal, Constant::String { .. }) {
         return ConstantForm::Str;
+    }
+    // An operator may call `format!` or other constants' functions, which a
+    // Rust `const` cannot.
+    if matches!(literal, Constant::BinaryOperator { .. }) {
+        return ConstantForm::Function;
     }
     let type_ = literal.type_();
     if type_is_copy(&type_) || is_fn_type(&type_) {
@@ -1555,7 +1563,7 @@ fn binop_to_rust(
 
     let left = operand(expr_to_rust(left, generics, ctx)?);
     let right = operand(expr_to_rust(right, generics, ctx)?);
-    Ok(format!("{left} {} {right}", binop_symbol(operator)))
+    Ok(binop_code(operator, &left, &right))
 }
 
 /// A Gleam block (`{ a && b } || c`) or `case` used as an operand is a Rust
@@ -2427,7 +2435,7 @@ fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String
         } => {
             let left = guard_to_rust(left, ctx)?;
             let right = guard_to_rust(right, ctx)?;
-            Ok(format!("{left} {} {right}", binop_symbol(operator)))
+            Ok(binop_code(operator, &left, &right))
         }
         // The typer puts a constant's value into the guard. A bare string
         // compares as `&str`; anything else is built like a Gleam value, so
@@ -2598,7 +2606,19 @@ fn constant_to_rust_as(
             Ok(render_bit_array(&parts))
         }
         Constant::RecordUpdate { .. } => bail!("record update constants are not supported yet"),
-        Constant::BinaryOperator { .. } => bail!("binary operator constants are not supported yet"),
+        // `const greeting = "hello" <> name`: Gleam allows only `<>` in
+        // constants. Such a constant is a function (see `constant_form`), so
+        // its operands may call other constants.
+        Constant::BinaryOperator {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            let left = constant_to_rust_as(left, true, ctx)?;
+            let right = constant_to_rust_as(right, true, ctx)?;
+            Ok(binop_code(operator, &left, &right))
+        }
         Constant::Todo { message, .. } => match message {
             Some(boxed) => {
                 if let Constant::String { value, .. } = boxed.as_ref() {
@@ -3197,7 +3217,7 @@ mod tests {
         let code = compile(
             "pub const limit = 3\n\npub type Who {\n  Agent(name: String)\n}\n\npub fn name(w: Who) -> String {\n  let Agent(name: name) = w\n  name\n}\n",
         );
-        assert!(code.contains("#[allow(non_upper_case_globals)]\npub const limit"), "{code}");
+        assert!(code.contains("#[allow(non_upper_case_globals, dead_code)]\npub const limit"), "{code}");
         assert!(!code.contains("name: name"), "{code}");
     }
 
@@ -3264,6 +3284,18 @@ mod tests {
         assert!(code.contains("pub const step"), "{code}");
         assert!(code.contains("pub fn half("), "{code}");
         assert!(code.contains("\nfn hidden("), "{code}");
+    }
+
+    #[test]
+    fn division_by_zero_follows_gleam() {
+        let code = compile(
+            "pub fn f(a: Int, b: Int, x: Float, y: Float) -> #(Int, Int, Float, Int) {\n  #(a / b, a % b, x /. y, a / 2)\n}\n",
+        );
+        assert!(code.contains("if __d == 0 { 0 } else { __n.wrapping_div(__d) }"), "{code}");
+        assert!(code.contains("if __d == 0 { 0 } else { __n.wrapping_rem(__d) }"), "{code}");
+        assert!(code.contains("if __d == 0.0 { 0.0 } else { __n / __d }"), "{code}");
+        // A literal divisor that is not 0 or -1 needs no check.
+        assert!(code.contains("a / 2i64"), "{code}");
     }
 
     #[test]
