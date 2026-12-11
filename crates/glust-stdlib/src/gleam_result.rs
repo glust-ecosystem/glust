@@ -62,3 +62,52 @@ pub fn all<T, E>(results: Vec<Result<T, E>>) -> Result<Vec<T>, E> {
 pub fn values<T, E>(results: Vec<Result<T, E>>) -> Vec<T> {
     results.into_iter().filter_map(|r| r.ok()).collect()
 }
+
+pub fn unwrap_both<T>(result: Result<T, T>) -> T {
+    match result {
+        Ok(value) | Err(value) => value,
+    }
+}
+
+pub fn unwrap_error<T, E>(result: Result<T, E>, default: E) -> E {
+    match result {
+        Ok(_) => default,
+        Err(error) => error,
+    }
+}
+
+pub fn lazy_unwrap<T, E>(result: Result<T, E>, default: impl Fn() -> T) -> T {
+    result.unwrap_or_else(|_| default())
+}
+
+pub fn lazy_or<T, E>(first: Result<T, E>, second: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    first.or_else(|_| second())
+}
+
+pub fn flatten<T, E>(result: Result<Result<T, E>, E>) -> Result<T, E> {
+    result.and_then(|inner| inner)
+}
+
+pub fn replace_error<T, E, F>(result: Result<T, E>, error: F) -> Result<T, F> {
+    result.map_err(|_| error)
+}
+
+pub fn try_recover<T, E, F>(result: Result<T, E>, fun: impl Fn(E) -> Result<T, F>) -> Result<T, F> {
+    result.or_else(fun)
+}
+
+#[cfg(test)]
+mod added_tests {
+    use super::*;
+
+    #[test]
+    fn functions_added_in_patch_0060() {
+        assert_eq!(unwrap_both::<i64>(Err(3)), 3);
+        assert_eq!(unwrap_error::<i64, &str>(Ok(1), "d"), "d");
+        assert_eq!(lazy_unwrap::<i64, ()>(Err(()), || 7), 7);
+        assert_eq!(lazy_or::<i64, ()>(Err(()), || Ok(2)), Ok(2));
+        assert_eq!(flatten::<i64, ()>(Ok(Ok(5))), Ok(5));
+        assert_eq!(replace_error::<i64, (), &str>(Err(()), "e"), Err("e"));
+        assert_eq!(try_recover::<i64, (), ()>(Err(()), |_| Ok(9)), Ok(9));
+    }
+}

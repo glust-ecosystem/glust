@@ -1,14 +1,20 @@
+import gleam/option.{type Option}
+
 pub type Dict(key, value)
 
 pub fn new() -> Dict(key, value) {
   todo
 }
 
-pub fn insert(dict: Dict(key, value), key: key, value: value) -> Dict(key, value) {
+pub fn insert(
+  into dict: Dict(key, value),
+  for key: key,
+  insert value: value,
+) -> Dict(key, value) {
   todo
 }
 
-pub fn get(dict: Dict(key, value), key: key) -> Result(value, Nil) {
+pub fn get(from dict: Dict(key, value), get key: key) -> Result(value, Nil) {
   todo
 }
 
@@ -53,9 +59,9 @@ pub fn merge(base: Dict(key, value), over: Dict(key, value)) -> Dict(key, value)
 }
 
 pub fn fold(
-  dict: Dict(key, value),
-  initial: state,
-  fun: fn(state, key, value) -> state,
+  over dict: Dict(key, value),
+  from initial: state,
+  with fun: fn(state, key, value) -> state,
 ) -> state {
   todo
 }
@@ -97,5 +103,21 @@ pub fn combine(
 }
 
 pub fn singleton(key: key, value: value) -> Dict(key, value) {
+  todo
+}
+
+pub fn upsert(
+  in dict: Dict(key, value),
+  update key: key,
+  with fun: fn(Option(value)) -> value,
+) -> Dict(key, value) {
+  todo
+}
+
+pub fn is_empty(dict: Dict(key, value)) -> Bool {
+  todo
+}
+
+pub fn each(dict: Dict(key, value), fun: fn(key, value) -> a) -> Nil {
   todo
 }

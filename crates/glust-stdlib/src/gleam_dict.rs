@@ -148,3 +148,47 @@ pub fn combine<K: PartialEq, V>(
     }
     dict
 }
+
+/// Gleam's `dict.upsert`: the function gets `Some(value)` when the key is
+/// there and `None` when it is not.
+pub fn upsert<K: PartialEq, V>(
+    mut dict: Vec<(K, V)>,
+    key: K,
+    fun: impl Fn(Option<V>) -> V,
+) -> Vec<(K, V)> {
+    match dict.iter().position(|(k, _)| *k == key) {
+        Some(pos) => {
+            let (k, v) = dict.remove(pos);
+            dict.insert(pos, (k, fun(Some(v))));
+        }
+        None => {
+            let new = fun(None);
+            dict.push((key, new));
+        }
+    }
+    dict
+}
+
+pub fn is_empty<K, V>(dict: Vec<(K, V)>) -> bool {
+    dict.is_empty()
+}
+
+pub fn each<K, V, A>(dict: Vec<(K, V)>, fun: impl Fn(K, V) -> A) {
+    for (k, v) in dict {
+        fun(k, v);
+    }
+}
+
+#[cfg(test)]
+mod added_tests {
+    use super::*;
+
+    #[test]
+    fn functions_added_in_patch_0060() {
+        let d = upsert(vec![("a", 1)], "a", |c| c.map_or(1, |n| n + 1));
+        let d = upsert(d, "b", |c| c.map_or(1, |n| n + 1));
+        assert_eq!(d, vec![("a", 2), ("b", 1)]);
+        assert!(is_empty::<i64, i64>(vec![]));
+        each(d, |_, _| ());
+    }
+}
