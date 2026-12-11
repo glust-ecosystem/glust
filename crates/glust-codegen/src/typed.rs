@@ -269,32 +269,100 @@ fn generate_constant(
         Publicity::Private | Publicity::Internal { .. } => "",
     };
 
-    // Gleam strings are immutable and `const` cannot own a `String` in Rust,
-    // so a String constant becomes a `&'static str`.
-    let code = constant_to_rust(&constant.value, ctx)?;
-    if is_string_constant(&constant.value) {
-        // Gleam constants are lower case by the language's own rules.
-        out.push_line("#[allow(non_upper_case_globals)]");
-        out.push_line(format!(
-            "{publicity}const {}: &'static str = {code};",
-            constant.name
-        ));
-    } else {
+    // Gleam constants are lower case by the language's own rules.
+    out.push_line("#[allow(non_upper_case_globals)]");
+    match constant_form(&constant.value) {
+        // Gleam strings are immutable and `const` cannot own a `String` in
+        // Rust, so a String constant becomes a `&'static str`.
+        ConstantForm::Str => {
+            let code = constant_to_rust(&constant.value, ctx)?;
+            out.push_line(format!(
+                "{publicity}const {}: &'static str = {code};",
+                constant.name
+            ));
+        }
         // Rust needs a `const`'s type written out: `pub const limit: i64 = 200i64;`.
-        let ty = rust_type(
-            &constant.type_,
-            &mut HashMap::new(),
-            false,
-            &ctx.current_module,
-            ctx,
-        )?;
-        out.push_line("#[allow(non_upper_case_globals)]");
-        out.push_line(format!(
-            "{publicity}const {}: {ty} = {code};",
-            constant.name
-        ));
+        ConstantForm::Plain => {
+            let code = constant_to_rust(&constant.value, ctx)?;
+            let ty = rust_type(
+                &constant.type_,
+                &mut HashMap::new(),
+                false,
+                &ctx.current_module,
+                ctx,
+            )?;
+            out.push_line(format!(
+                "{publicity}const {}: {ty} = {code};",
+                constant.name
+            ));
+        }
+        // A Rust `const` cannot own heap values (`String`, `Vec`), so a
+        // constant that holds them is a function that builds the value:
+        // `pub fn home() -> Point { Point { x: 1i64, label: "home".to_string() } }`.
+        ConstantForm::Function => {
+            let code = owned_constant_to_rust(&constant.value, ctx)?;
+            let ty = rust_type(
+                &constant.type_,
+                &mut HashMap::new(),
+                false,
+                &ctx.current_module,
+                ctx,
+            )?;
+            out.push_line(format!("{publicity}fn {}() -> {ty} {{", constant.name));
+            {
+                let _indent = out.indent();
+                out.push_line(code);
+            }
+            out.push_line("}");
+        }
     }
     Ok(())
+}
+
+/// How a module constant is rendered in Rust, and so how a use of it reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConstantForm {
+    /// `const limit: i64 = 200i64;`, used as `limit`.
+    Plain,
+    /// `const name: &'static str = "...";`, used as `name.to_string()`.
+    Str,
+    /// `fn home() -> Point { ... }`, used as `home()`.
+    Function,
+}
+
+/// The form of a constant, decided from its value alone, so that its
+/// definition and every use, in this module or another, agree.
+fn constant_form(literal: &Constant<Arc<Type>>) -> ConstantForm {
+    if matches!(literal, Constant::String { .. }) {
+        return ConstantForm::Str;
+    }
+    let type_ = literal.type_();
+    if type_is_copy(&type_) || is_fn_type(&type_) {
+        ConstantForm::Plain
+    } else {
+        ConstantForm::Function
+    }
+}
+
+/// Whether a type is a function type, following type variable links.
+fn is_fn_type(ty: &Type) -> bool {
+    match ty {
+        Type::Fn { .. } => true,
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => is_fn_type(type_),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A use of a constant whose Rust name is `path`, as an owned Gleam value.
+fn constant_use(path: String, literal: &Constant<Arc<Type>>) -> String {
+    match constant_form(literal) {
+        ConstantForm::Plain => path,
+        ConstantForm::Str => format!("{path}.to_string()"),
+        ConstantForm::Function => format!("{path}()"),
+    }
 }
 
 fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context) -> Result<()> {
@@ -676,10 +744,13 @@ fn expr_to_rust(
                 }
             } else if let Some(path) = imported_record_path(name, constructor, ctx) {
                 Ok(path)
-            } else if is_string_constant_ref(constructor) {
-                // String constants are `&'static str` in Rust (see
-                // `generate_constant`); a use is a `String` value.
-                Ok(format!("{}.to_string()", var_to_rust(name, ctx)))
+            } else if let gleam_core::type_::ValueConstructorVariant::ModuleConstant {
+                literal, ..
+            } = &constructor.variant
+            {
+                // See `generate_constant`: a string constant is a `&'static
+                // str` and a constant holding heap values is a function.
+                Ok(constant_use(var_to_rust(name, ctx), literal))
             } else if ctx.captured_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
             {
@@ -885,12 +956,20 @@ fn expr_to_rust(
             module_alias,
             label,
             type_,
+            constructor,
             ..
         } => {
             // An imported record constructor used as a value, e.g. `p.Red`
             // (a bare enum variant), resolves to its full Rust path.
             if let Some(info) = record_info(label, type_, ctx) {
                 Ok(info.path)
+            } else if let gleam_core::type_::ModuleValueConstructor::Constant { literal, .. } =
+                constructor
+            {
+                Ok(constant_use(
+                    format!("{module_alias}::{}", crate::rust_ident(label)),
+                    literal,
+                ))
             } else {
                 Ok(format!("{module_alias}::{}", crate::rust_ident(label)))
             }
@@ -1103,12 +1182,12 @@ fn owned_expr(
 /// non-Copy concrete type (`String`, `Vec`, `Result`, `Option`, user types).
 /// Variables bound by a list pattern of a borrowed subject are already cloned
 /// (or dereferenced, for Copy types) when the variable expression is rendered.
-fn is_string_constant_ref(constructor: &gleam_core::type_::ValueConstructor) -> bool {
+fn is_owned_constant_ref(constructor: &gleam_core::type_::ValueConstructor) -> bool {
     matches!(
-        constructor.variant,
-        gleam_core::type_::ValueConstructorVariant::ModuleConstant { .. }
-    ) && matches!(&*constructor.type_, Type::Named { module, name, .. }
-        if module.as_str() == "gleam" && name.as_str() == "String")
+        &constructor.variant,
+        gleam_core::type_::ValueConstructorVariant::ModuleConstant { literal, .. }
+            if constant_form(literal) != ConstantForm::Plain
+    )
 }
 
 /// A struct field in a pattern: `name` when it binds a variable of the same
@@ -1209,7 +1288,8 @@ fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
         TypedExpr::Var {
             name, constructor, ..
         } => {
-            !is_string_constant_ref(constructor)
+            // A use of a string or function constant is already a fresh value.
+            !is_owned_constant_ref(constructor)
                 && !ctx.borrowed_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
         }
@@ -2252,7 +2332,13 @@ fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String
             let right = guard_to_rust(right, ctx)?;
             Ok(format!("{left} {} {right}", binop_symbol(operator)))
         }
-        ClauseGuard::Constant(constant) => constant_to_rust(constant, ctx),
+        // The typer puts a constant's value into the guard. A bare string
+        // compares as `&str`; anything else is built like a Gleam value, so
+        // a record's string fields are `String`s.
+        ClauseGuard::Constant(constant @ Constant::String { .. }) => {
+            constant_to_rust(constant, ctx)
+        }
+        ClauseGuard::Constant(constant) => owned_constant_to_rust(constant, ctx),
         ClauseGuard::TupleIndex { index, tuple, .. } => {
             Ok(format!("{}.{index}", guard_to_rust(tuple, ctx)?))
         }
@@ -2263,38 +2349,109 @@ fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String
         ClauseGuard::ModuleSelect {
             module_alias,
             label,
+            literal,
             ..
-        } => Ok(format!("{module_alias}::{label}")),
+        } => {
+            let path = format!("{module_alias}::{}", crate::rust_ident(label));
+            // As in `constant_to_rust`: a string constant compares as `&str`.
+            match constant_form(literal) {
+                ConstantForm::Str => Ok(path),
+                _ => Ok(constant_use(path, literal)),
+            }
+        }
         other => bail!("guard not supported in Milestone 2: {other:?}"),
     }
 }
 
+/// A constant as a Rust constant expression: string literals stay `&str`.
+/// Used for `const` items and in guards.
 fn constant_to_rust(constant: &Constant<Arc<Type>>, ctx: &Context) -> Result<String> {
+    constant_to_rust_as(constant, false, ctx)
+}
+
+/// A constant as an owned Gleam value (`"a".to_string()`, `vec![...]`), for
+/// the body of a constant rendered as a function.
+fn owned_constant_to_rust(constant: &Constant<Arc<Type>>, ctx: &Context) -> Result<String> {
+    constant_to_rust_as(constant, true, ctx)
+}
+
+fn constant_to_rust_as(
+    constant: &Constant<Arc<Type>>,
+    owned: bool,
+    ctx: &Context,
+) -> Result<String> {
+    let constant_to_rust = |constant: &Constant<Arc<Type>>, ctx: &Context| {
+        constant_to_rust_as(constant, owned, ctx)
+    };
     match constant {
         Constant::Int { value, .. } => Ok(format!("{value}i64")),
         Constant::Float { value, .. } => Ok(value.to_string()),
+        Constant::String { value, .. } if owned => Ok(format!("{}.to_string()", escape_string(value))),
         Constant::String { value, .. } => Ok(escape_string(value)),
-        Constant::Var { name, .. } => Ok(var_to_rust(name, ctx)),
-        Constant::Record {
-            name, arguments, ..
+        Constant::Var {
+            name,
+            module,
+            constructor,
+            ..
         } => {
-            let path = match ctx.constructors.get(name.as_str()) {
-                Some(ConstructorRef::Struct { type_name, .. }) => type_name.clone(),
-                Some(ConstructorRef::Variant {
-                    type_name, variant, ..
-                }) => format!("{type_name}::{variant}"),
-                None => name.to_string(),
+            let path = match module {
+                Some((alias, _)) => format!("{alias}::{}", crate::rust_ident(name)),
+                None => var_to_rust(name, ctx),
             };
-            match arguments {
-                Some(arguments) => {
-                    let args = arguments
-                        .iter()
-                        .map(|arg| constant_to_rust(&arg.value, ctx))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(format!("{path}({})", args.join(", ")))
-                }
-                None => Ok(path),
+            match constructor.as_deref().map(|c| &c.variant) {
+                Some(gleam_core::type_::ValueConstructorVariant::ModuleConstant {
+                    literal, ..
+                }) => match constant_form(literal) {
+                    // In a `const` or a guard a string constant stays `&str`.
+                    ConstantForm::Str if !owned => Ok(path),
+                    _ => Ok(constant_use(path, literal)),
+                },
+                _ => Ok(path),
             }
+        }
+        Constant::Record {
+            name,
+            arguments,
+            type_,
+            ..
+        } => {
+            // The same paths and labels as a record built in an expression.
+            let info = record_info(name, type_, ctx).or_else(|| {
+                prelude_constructor(name).map(|path| RecordInfo {
+                    path: path.to_string(),
+                    fields: vec![None; arguments.as_ref().map_or(0, Vec::len)],
+                })
+            });
+            let Some(info) = info else {
+                bail!("constant record `{name}` could not be resolved");
+            };
+            let Some(arguments) = arguments else {
+                return Ok(info.path);
+            };
+            let args = arguments
+                .iter()
+                .map(|arg| constant_to_rust(&arg.value, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            if info.fields.iter().all(Option::is_none) {
+                return Ok(format!("{}({})", info.path, args.join(", ")));
+            }
+            // The typer puts the arguments in field order; a label, when
+            // given, names its field directly.
+            let named = arguments
+                .iter()
+                .zip(args)
+                .enumerate()
+                .map(|(i, (arg, code))| {
+                    let label = match &arg.label {
+                        Some(label) => label.to_string(),
+                        None => info.fields.get(i).cloned().flatten().ok_or_else(|| {
+                            anyhow::anyhow!("unlabelled argument to a record with labels")
+                        })?,
+                    };
+                    Ok(field_pattern(&label, &code))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
         }
         Constant::Tuple { elements, .. } => {
             let items = elements
@@ -2322,14 +2479,16 @@ fn constant_to_rust(constant: &Constant<Arc<Type>>, ctx: &Context) -> Result<Str
                 .iter()
                 .map(|element| constant_to_rust(element, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            let rest = match tail {
+            match tail {
                 Some(tail) => {
                     let inner = constant_to_rust(tail, ctx)?;
-                    format!(", {inner}")
+                    Ok(format!(
+                        "{{ let mut __list = vec![{}]; __list.extend({inner}); __list }}",
+                        items.join(", ")
+                    ))
                 }
-                None => String::new(),
-            };
-            Ok(format!("vec![{}]{rest}", items.join(", ")))
+                None => Ok(format!("vec![{}]", items.join(", "))),
+            }
         }
         Constant::BitArray { segments, .. } => {
             let parts = segments
@@ -2371,11 +2530,6 @@ fn prelude_constructor(name: &str) -> Option<&'static str> {
         "None" => Some("None"),
         _ => None,
     }
-}
-
-/// Whether a `Constant` is a String (used for the `&'static str` const rule).
-fn is_string_constant(constant: &Constant<Arc<Type>>) -> bool {
-    matches!(constant, Constant::String { .. })
 }
 
 /// Whether a typed node's `Arc<Type>` is `String`.
@@ -2957,6 +3111,19 @@ mod tests {
         );
         assert!(code.contains("Pet::Cat { name, .. } => name.clone(), Pet::Dog { name, .. } => name.clone()"), "{code}");
         assert!(code.contains("Pet::Cat { lives, .. } => lives.clone(), _ => unreachable!"), "{code}");
+    }
+
+    #[test]
+    fn constants_holding_heap_values_are_functions() {
+        let code = compile(
+            "pub type Point {\n  Point(x: Int, label: String)\n}\n\npub type Mode {\n  Draft\n  Final(version: Int)\n}\n\npub const home = Point(1, \"home\")\n\npub const modes = [Draft, Final(2)]\n\npub const limit = 3\n\npub fn label() -> String {\n  home.label\n}\n\npub fn is_home(p: Point) -> Bool {\n  case p {\n    q if q == home -> True\n    _ -> False\n  }\n}\n",
+        );
+        assert!(code.contains("pub fn home() -> Point {"), "{code}");
+        assert!(code.contains("Point { x: 1i64, label: \"home\".to_string() }"), "{code}");
+        assert!(code.contains("vec![Mode::Draft, Mode::Final { version: 2i64 }]"), "{code}");
+        assert!(code.contains("pub const limit: i64 = 3i64;"), "{code}");
+        assert!(code.contains("home().label"), "{code}");
+        assert!(!code.contains("home().clone()"), "{code}");
     }
 
     #[test]
