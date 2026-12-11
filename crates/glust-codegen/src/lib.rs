@@ -249,10 +249,7 @@ pub fn generate_module(module: &UntypedModule) -> Result<String> {
             type_to_rust(annotation, &HashMap::new())?
         };
         let value = constant_to_rust(&constant.value, &ctx)?;
-        let publicity = match constant.publicity {
-            Publicity::Public => "pub ",
-            Publicity::Private | Publicity::Internal { .. } => "",
-        };
+        let publicity = rust_visibility(constant.publicity);
         if !first {
             out.newline();
         }
@@ -277,11 +274,18 @@ pub fn generate_module(module: &UntypedModule) -> Result<String> {
     Ok(out.finish())
 }
 
+/// The Rust visibility for a Gleam definition. `@internal` values are public
+/// to the rest of the package (they are only hidden from documentation), so
+/// they must stay `pub`; other modules call them.
+pub(crate) fn rust_visibility(publicity: Publicity) -> &'static str {
+    match publicity {
+        Publicity::Public | Publicity::Internal { .. } => "pub ",
+        Publicity::Private => "",
+    }
+}
+
 fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>) -> Result<()> {
-    let publicity = match ty.publicity {
-        Publicity::Public => "pub ",
-        Publicity::Private | Publicity::Internal { .. } => "",
-    };
+    let publicity = rust_visibility(ty.publicity);
 
     // For opaque types, the type is public but constructors/fields are not exported.
     let is_opaque = ty.opaque;
@@ -386,10 +390,7 @@ fn generate_function(
         bail!("anonymous top-level functions are not supported");
     };
 
-    let publicity = match f.publicity {
-        Publicity::Public => "pub ",
-        Publicity::Private | Publicity::Internal { .. } => "",
-    };
+    let publicity = rust_visibility(f.publicity);
 
     out.push_line(format!("{publicity}fn {name}("));
     {

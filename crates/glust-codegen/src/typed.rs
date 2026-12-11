@@ -12,11 +12,11 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use gleam_core::ast::{
     Assignment, AssignmentKind, BinOp, CallArg, ClauseGuard, Constant, MultiPattern, Pattern,
-    Publicity, Statement, TypedExpr, TypedFunction, TypedModule, TypedStatement,
+    Statement, TypedExpr, TypedFunction, TypedModule, TypedStatement,
 };
 use gleam_core::type_::{Type, TypeVar};
 
-use crate::{binop_symbol, escape_string, var_to_rust, ConstructorRef, Context, Emitter};
+use crate::{binop_symbol, escape_string, rust_visibility, var_to_rust, ConstructorRef, Context, Emitter};
 
 /// Generate Rust source for a fully typed Gleam module.
 ///
@@ -151,10 +151,7 @@ fn generate_custom_type(
     current_module: &str,
     ctx: &Context,
 ) -> Result<()> {
-    let publicity = match ty.publicity {
-        Publicity::Public => "pub ",
-        Publicity::Private | Publicity::Internal { .. } => "",
-    };
+    let publicity = rust_visibility(ty.publicity);
 
     // For opaque types, the type is public but constructors are not exported.
     // In Rust, we model this by making the type public but keeping fields/variants private.
@@ -264,10 +261,7 @@ fn generate_constant(
     constant: &gleam_core::ast::TypedModuleConstant,
     ctx: &Context,
 ) -> Result<()> {
-    let publicity = match constant.publicity {
-        Publicity::Public => "pub ",
-        Publicity::Private | Publicity::Internal { .. } => "",
-    };
+    let publicity = rust_visibility(constant.publicity);
 
     // Gleam constants are lower case by the language's own rules.
     out.push_line("#[allow(non_upper_case_globals)]");
@@ -366,10 +360,7 @@ fn constant_use(path: String, literal: &Constant<Arc<Type>>) -> String {
 }
 
 fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context) -> Result<()> {
-    let publicity = match function.publicity {
-        Publicity::Public => "pub ",
-        Publicity::Private | Publicity::Internal { .. } => "",
-    };
+    let publicity = rust_visibility(function.publicity);
     let name = function
         .name
         .as_ref()
@@ -3191,6 +3182,18 @@ mod tests {
             "pub type Tone {\n  Dark\n  Light\n}\n\nfn keep(t: Tone) -> Tone {\n  t\n}\n\npub fn f() -> Tone {\n  keep(Dark)\n}\n",
         );
         assert!(code.contains("keep(Tone::Dark)"), "{code}");
+    }
+
+    #[test]
+    fn internal_definitions_stay_public() {
+        let code = compile(
+            "@internal\npub type Unit {\n  Metre\n}\n\n@internal\npub const unit = Metre\n\n@internal\npub const step = 2\n\n@internal\npub fn half(x: Int) -> Int {\n  x / 2\n}\n\nfn hidden() -> Int {\n  1\n}\n",
+        );
+        assert!(code.contains("pub enum Unit"), "{code}");
+        assert!(code.contains("pub fn unit()"), "{code}");
+        assert!(code.contains("pub const step"), "{code}");
+        assert!(code.contains("pub fn half("), "{code}");
+        assert!(code.contains("\nfn hidden("), "{code}");
     }
 
     #[test]
