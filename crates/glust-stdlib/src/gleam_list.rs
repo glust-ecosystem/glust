@@ -91,3 +91,317 @@ pub fn flatten<T>(lists: Vec<Vec<T>>) -> Vec<T> {
 pub fn filter_map<T, U, E>(list: Vec<T>, fun: impl Fn(T) -> Result<U, E>) -> Vec<U> {
     list.into_iter().filter_map(|x| fun(x).ok()).collect()
 }
+
+// Added in patch 0033: the rest of Gleam's `gleam/list` that Glust can
+// express. Argument order follows the Gleam declarations; labels only
+// matter to the Gleam typer.
+
+pub fn new<T>() -> Vec<T> {
+    Vec::new()
+}
+
+pub fn wrap<T>(item: T) -> Vec<T> {
+    vec![item]
+}
+
+pub fn is_empty<T>(list: Vec<T>) -> bool {
+    list.is_empty()
+}
+
+pub fn count<T>(list: Vec<T>, predicate: impl Fn(T) -> bool) -> i64 {
+    list.into_iter().map(predicate).filter(|holds| *holds).count() as i64
+}
+
+pub fn rest<T>(list: Vec<T>) -> Result<Vec<T>, ()> {
+    if list.is_empty() {
+        Err(())
+    } else {
+        Ok(list.into_iter().skip(1).collect())
+    }
+}
+
+pub fn last<T>(list: Vec<T>) -> Result<T, ()> {
+    list.into_iter().last().ok_or(())
+}
+
+pub fn prepend<T>(list: Vec<T>, item: T) -> Vec<T> {
+    let mut out = Vec::with_capacity(list.len() + 1);
+    out.push(item);
+    out.extend(list);
+    out
+}
+
+pub fn index_map<T, U>(list: Vec<T>, fun: impl Fn(T, i64) -> U) -> Vec<U> {
+    list.into_iter()
+        .enumerate()
+        .map(|(i, x)| fun(x, i as i64))
+        .collect()
+}
+
+/// Stops at the end of the shorter list, as Gleam's does.
+pub fn map2<A, B, C>(list1: Vec<A>, list2: Vec<B>, fun: impl Fn(A, B) -> C) -> Vec<C> {
+    list1
+        .into_iter()
+        .zip(list2)
+        .map(|(a, b)| fun(a, b))
+        .collect()
+}
+
+/// Stops at the first error.
+pub fn try_map<T, U, E>(list: Vec<T>, fun: impl Fn(T) -> Result<U, E>) -> Result<Vec<U>, E> {
+    list.into_iter().map(fun).collect()
+}
+
+pub fn fold_right<T, U>(list: Vec<T>, initial: U, fun: impl Fn(U, T) -> U) -> U {
+    list.into_iter().rev().fold(initial, fun)
+}
+
+pub fn index_fold<T, U>(list: Vec<T>, initial: U, fun: impl Fn(U, T, i64) -> U) -> U {
+    list.into_iter()
+        .enumerate()
+        .fold(initial, |acc, (i, x)| fun(acc, x, i as i64))
+}
+
+/// Stops at the first error.
+pub fn try_fold<T, U, E>(
+    list: Vec<T>,
+    initial: U,
+    fun: impl Fn(U, T) -> Result<U, E>,
+) -> Result<U, E> {
+    let mut acc = initial;
+    for x in list {
+        acc = fun(acc, x)?;
+    }
+    Ok(acc)
+}
+
+pub fn reduce<T>(list: Vec<T>, fun: impl Fn(T, T) -> T) -> Result<T, ()> {
+    list.into_iter().reduce(fun).ok_or(())
+}
+
+/// Every intermediate result of a fold, without the initial value:
+/// `scan([1, 2, 3], 100, int.add)` is `[101, 103, 106]`.
+pub fn scan<T, U: Clone>(list: Vec<T>, initial: U, fun: impl Fn(U, T) -> U) -> Vec<U> {
+    let mut acc = initial;
+    let mut out = Vec::with_capacity(list.len());
+    for x in list {
+        acc = fun(acc, x);
+        out.push(acc.clone());
+    }
+    out
+}
+
+pub fn find_map<T, U, E>(list: Vec<T>, fun: impl Fn(T) -> Result<U, E>) -> Result<U, ()> {
+    list.into_iter().find_map(|x| fun(x).ok()).ok_or(())
+}
+
+/// Stops at the end of the shorter list, as Gleam's does.
+pub fn zip<A, B>(list: Vec<A>, other: Vec<B>) -> Vec<(A, B)> {
+    list.into_iter().zip(other).collect()
+}
+
+pub fn unzip<A, B>(input: Vec<(A, B)>) -> (Vec<A>, Vec<B>) {
+    input.into_iter().unzip()
+}
+
+pub fn intersperse<T: Clone>(list: Vec<T>, elem: T) -> Vec<T> {
+    let mut out = Vec::with_capacity(list.len() * 2);
+    for (i, x) in list.into_iter().enumerate() {
+        if i > 0 {
+            out.push(elem.clone());
+        }
+        out.push(x);
+    }
+    out
+}
+
+/// Keeps the first of equal elements, in order. Quadratic: Glust's generic
+/// values have `PartialEq` but not `Hash`.
+pub fn unique<T: PartialEq>(list: Vec<T>) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for x in list {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+pub fn repeat<T: Clone>(a: T, times: i64) -> Vec<T> {
+    vec![a; times.max(0) as usize]
+}
+
+/// Both ends included; counts down when `start > stop`.
+pub fn range(start: i64, stop: i64) -> Vec<i64> {
+    if start <= stop {
+        (start..=stop).collect()
+    } else {
+        (stop..=start).rev().collect()
+    }
+}
+
+pub fn split<T>(list: Vec<T>, index: i64) -> (Vec<T>, Vec<T>) {
+    let mut first = list;
+    let at = (index.max(0) as usize).min(first.len());
+    let second = first.split_off(at);
+    (first, second)
+}
+
+pub fn split_while<T: Clone>(list: Vec<T>, predicate: impl Fn(T) -> bool) -> (Vec<T>, Vec<T>) {
+    let at = list
+        .iter()
+        .position(|x| !predicate(x.clone()))
+        .unwrap_or(list.len());
+    split(list, at as i64)
+}
+
+/// `#(trues, falses)`, each in the original order.
+pub fn partition<T: Clone>(list: Vec<T>, categorise: impl Fn(T) -> bool) -> (Vec<T>, Vec<T>) {
+    list.into_iter().partition(|x| categorise(x.clone()))
+}
+
+pub fn drop_while<T: Clone>(list: Vec<T>, predicate: impl Fn(T) -> bool) -> Vec<T> {
+    split_while(list, predicate).1
+}
+
+pub fn take_while<T: Clone>(list: Vec<T>, predicate: impl Fn(T) -> bool) -> Vec<T> {
+    split_while(list, predicate).0
+}
+
+/// Runs of consecutive elements for which `f` gives the same key.
+pub fn chunk<T: Clone, K: PartialEq>(list: Vec<T>, f: impl Fn(T) -> K) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = Vec::new();
+    let mut current_key: Option<K> = None;
+    for x in list {
+        let key = f(x.clone());
+        match (&current_key, out.last_mut()) {
+            (Some(k), Some(run)) if *k == key => run.push(x),
+            _ => {
+                out.push(vec![x]);
+                current_key = Some(key);
+            }
+        }
+    }
+    out
+}
+
+/// Chunks of `count` elements; the last may be shorter. A count below 1 is
+/// taken as 1 (Glust's choice: the result must still be finite).
+pub fn sized_chunk<T: Clone>(list: Vec<T>, count: i64) -> Vec<Vec<T>> {
+    let size = count.max(1) as usize;
+    list.chunks(size).map(|c| c.to_vec()).collect()
+}
+
+pub fn window_by_2<T: Clone>(list: Vec<T>) -> Vec<(T, T)> {
+    list.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect()
+}
+
+/// The largest element; the first of equal largest ones.
+pub fn max<T: Clone>(list: Vec<T>, compare: impl Fn(T, T) -> crate::gleam_order::Order) -> Result<T, ()> {
+    let mut items = list.into_iter();
+    let first = items.next().ok_or(())?;
+    Ok(items.fold(first, |best, x| {
+        match compare(best.clone(), x.clone()) {
+            crate::gleam_order::Order::Lt => x,
+            _ => best,
+        }
+    }))
+}
+
+pub fn key_find<K: PartialEq, V>(keyword_list: Vec<(K, V)>, desired_key: K) -> Result<V, ()> {
+    keyword_list
+        .into_iter()
+        .find(|(k, _)| *k == desired_key)
+        .map(|(_, v)| v)
+        .ok_or(())
+}
+
+pub fn key_filter<K: PartialEq, V>(keyword_list: Vec<(K, V)>, desired_key: K) -> Vec<V> {
+    keyword_list
+        .into_iter()
+        .filter(|(k, _)| *k == desired_key)
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// Replaces the value of the first pair with `key`, or adds the pair at the
+/// end.
+pub fn key_set<K: PartialEq, V>(list: Vec<(K, V)>, key: K, value: V) -> Vec<(K, V)> {
+    let mut out = list;
+    match out.iter_mut().find(|(k, _)| *k == key) {
+        Some(pair) => pair.1 = value,
+        None => out.push((key, value)),
+    }
+    out
+}
+
+#[cfg(test)]
+mod added_tests {
+    use super::*;
+    use crate::gleam_order::Order;
+
+    fn cmp(a: i64, b: i64) -> Order {
+        crate::gleam_order::compare(a, b)
+    }
+
+    #[test]
+    fn small_helpers() {
+        assert_eq!(new::<i64>(), Vec::<i64>::new());
+        assert_eq!(wrap(1), vec![1]);
+        assert!(is_empty(Vec::<i64>::new()));
+        assert_eq!(count(vec![1, 2, 3, 4], |x| x % 2 == 0), 2);
+        assert_eq!(rest(vec![1, 2]), Ok(vec![2]));
+        assert_eq!(rest(Vec::<i64>::new()), Err(()));
+        assert_eq!(last(vec![1, 2]), Ok(2));
+        assert_eq!(prepend(vec![2, 3], 1), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn mapping_and_folding() {
+        assert_eq!(index_map(vec!["a", "b"], |x, i| format!("{i}{x}")), vec!["0a", "1b"]);
+        assert_eq!(map2(vec![1, 2, 3], vec![10, 20], |a, b| a + b), vec![11, 22]);
+        assert_eq!(try_map(vec![1, 2], |x| if x > 0 { Ok(x) } else { Err(x) }), Ok(vec![1, 2]));
+        assert_eq!(try_map(vec![1, -2, -3], |x| if x > 0 { Ok(x) } else { Err(x) }), Err(-2));
+        assert_eq!(fold_right(vec![1, 2, 3], vec![], |mut acc, x| { acc.push(x); acc }), vec![3, 2, 1]);
+        assert_eq!(index_fold(vec![5, 5], 0, |acc, x, i| acc + x * i), 5);
+        assert_eq!(try_fold(vec![1, 2], 0, |acc, x| Ok::<i64, ()>(acc + x)), Ok(3));
+        assert_eq!(reduce(vec![1, 2, 3], |a, b| a + b), Ok(6));
+        assert_eq!(reduce(Vec::<i64>::new(), |a, b| a + b), Err(()));
+        assert_eq!(scan(vec![1, 2, 3], 100, |a, b| a + b), vec![101, 103, 106]);
+        assert_eq!(find_map(vec![1, 2, 3], |x| if x > 1 { Ok(x * 10) } else { Err(()) }), Ok(20));
+    }
+
+    #[test]
+    fn shaping() {
+        assert_eq!(zip(vec![1, 2, 3], vec!["a", "b"]), vec![(1, "a"), (2, "b")]);
+        assert_eq!(unzip(vec![(1, "a"), (2, "b")]), (vec![1, 2], vec!["a", "b"]));
+        assert_eq!(intersperse(vec![1, 2, 3], 0), vec![1, 0, 2, 0, 3]);
+        assert_eq!(unique(vec![1, 2, 1, 3, 2]), vec![1, 2, 3]);
+        assert_eq!(repeat("x", 3), vec!["x", "x", "x"]);
+        assert_eq!(repeat("x", -1), Vec::<&str>::new());
+        assert_eq!(range(1, 3), vec![1, 2, 3]);
+        assert_eq!(range(3, 1), vec![3, 2, 1]);
+        assert_eq!(range(0, 0), vec![0]);
+        assert_eq!(split(vec![1, 2, 3], 1), (vec![1], vec![2, 3]));
+        assert_eq!(split(vec![1, 2], 9), (vec![1, 2], vec![]));
+        assert_eq!(split_while(vec![1, 2, 5, 1], |x| x < 3), (vec![1, 2], vec![5, 1]));
+        assert_eq!(partition(vec![1, 2, 3, 4], |x| x % 2 == 0), (vec![2, 4], vec![1, 3]));
+        assert_eq!(drop_while(vec![1, 2, 5, 1], |x| x < 3), vec![5, 1]);
+        assert_eq!(take_while(vec![1, 2, 5, 1], |x| x < 3), vec![1, 2]);
+        assert_eq!(chunk(vec![1, 2, 2, 3, 4, 4, 6], |x| x % 2), vec![vec![1], vec![2, 2], vec![3], vec![4, 4, 6]]);
+        assert_eq!(sized_chunk(vec![1, 2, 3, 4, 5], 2), vec![vec![1, 2], vec![3, 4], vec![5]]);
+        assert_eq!(window_by_2(vec![1, 2, 3]), vec![(1, 2), (2, 3)]);
+        assert_eq!(max(vec![3, 9, 2], cmp), Ok(9));
+        assert_eq!(max(Vec::<i64>::new(), cmp), Err(()));
+    }
+
+    #[test]
+    fn keyword_lists() {
+        let kw = vec![("a", 1), ("b", 2), ("a", 3)];
+        assert_eq!(key_find(kw.clone(), "a"), Ok(1));
+        assert_eq!(key_find(kw.clone(), "z"), Err(()));
+        assert_eq!(key_filter(kw.clone(), "a"), vec![1, 3]);
+        assert_eq!(key_set(kw.clone(), "b", 9), vec![("a", 1), ("b", 9), ("a", 3)]);
+        assert_eq!(key_set(vec![("a", 1)], "c", 4), vec![("a", 1), ("c", 4)]);
+    }
+}

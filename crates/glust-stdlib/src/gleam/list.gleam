@@ -1,10 +1,10 @@
 import gleam/order.{type Order}
 
-pub fn map(list: List(a), fun: fn(a) -> b) -> List(b) {
+pub fn map(list: List(a), with fun: fn(a) -> b) -> List(b) {
   todo
 }
 
-pub fn filter(list: List(a), fun: fn(a) -> Bool) -> List(a) {
+pub fn filter(list: List(a), keeping predicate: fn(a) -> Bool) -> List(a) {
   todo
 }
 
@@ -20,7 +20,7 @@ pub fn reverse(list: List(a)) -> List(a) {
   todo
 }
 
-pub fn contains(list: List(a), value: a) -> Bool {
+pub fn contains(list: List(a), any elem: a) -> Bool {
   todo
 }
 
@@ -28,7 +28,7 @@ pub fn first(list: List(a)) -> Result(a, Nil) {
   todo
 }
 
-pub fn fold(list: List(a), initial: b, fun: fn(b, a) -> b) -> b {
+pub fn fold(over list: List(a), from initial: b, with fun: fn(b, a) -> b) -> b {
   todo
 }
 
@@ -36,15 +36,15 @@ pub fn each(list: List(a), fun: fn(a) -> b) -> Nil {
   todo
 }
 
-pub fn find(list: List(a), fun: fn(a) -> Bool) -> Result(a, Nil) {
+pub fn find(in list: List(a), one_that is_desired: fn(a) -> Bool) -> Result(a, Nil) {
   todo
 }
 
-pub fn drop(list: List(a), n: Int) -> List(a) {
+pub fn drop(from list: List(a), up_to n: Int) -> List(a) {
   todo
 }
 
-pub fn take(list: List(a), n: Int) -> List(a) {
+pub fn take(from list: List(a), up_to n: Int) -> List(a) {
   todo
 }
 
@@ -73,5 +73,144 @@ pub fn flatten(lists: List(List(a))) -> List(a) {
 }
 
 pub fn filter_map(list: List(a), with fun: fn(a) -> Result(b, e)) -> List(b) {
+  todo
+}
+
+// Added in patch 0033: the rest of Gleam's `gleam/list` that Glust can
+// express, with Gleam's labels.
+
+pub fn new() -> List(a) {
+  todo
+}
+
+pub fn wrap(item: a) -> List(a) {
+  todo
+}
+
+pub fn is_empty(list: List(a)) -> Bool {
+  todo
+}
+
+pub fn count(list: List(a), where predicate: fn(a) -> Bool) -> Int {
+  todo
+}
+
+pub fn rest(list: List(a)) -> Result(List(a), Nil) {
+  todo
+}
+
+pub fn last(list: List(a)) -> Result(a, Nil) {
+  todo
+}
+
+pub fn prepend(to list: List(a), this item: a) -> List(a) {
+  todo
+}
+
+pub fn index_map(list: List(a), with fun: fn(a, Int) -> b) -> List(b) {
+  todo
+}
+
+pub fn map2(list1: List(a), list2: List(b), with fun: fn(a, b) -> c) -> List(c) {
+  todo
+}
+
+pub fn try_map(over list: List(a), with fun: fn(a) -> Result(b, e)) -> Result(List(b), e) {
+  todo
+}
+
+pub fn fold_right(over list: List(a), from initial: b, with fun: fn(b, a) -> b) -> b {
+  todo
+}
+
+pub fn index_fold(over list: List(a), from initial: b, with fun: fn(b, a, Int) -> b) -> b {
+  todo
+}
+
+pub fn try_fold(over list: List(a), from initial: b, with fun: fn(b, a) -> Result(b, e)) -> Result(b, e) {
+  todo
+}
+
+pub fn reduce(over list: List(a), with fun: fn(a, a) -> a) -> Result(a, Nil) {
+  todo
+}
+
+pub fn scan(over list: List(a), from initial: b, with fun: fn(b, a) -> b) -> List(b) {
+  todo
+}
+
+pub fn find_map(in list: List(a), with fun: fn(a) -> Result(b, c)) -> Result(b, Nil) {
+  todo
+}
+
+pub fn zip(list: List(a), with other: List(b)) -> List(#(a, b)) {
+  todo
+}
+
+pub fn unzip(input: List(#(a, b))) -> #(List(a), List(b)) {
+  todo
+}
+
+pub fn intersperse(list: List(a), with elem: a) -> List(a) {
+  todo
+}
+
+pub fn unique(list: List(a)) -> List(a) {
+  todo
+}
+
+pub fn repeat(item a: a, times times: Int) -> List(a) {
+  todo
+}
+
+pub fn range(from start: Int, to stop: Int) -> List(Int) {
+  todo
+}
+
+pub fn split(list: List(a), at index: Int) -> #(List(a), List(a)) {
+  todo
+}
+
+pub fn split_while(list: List(a), satisfying predicate: fn(a) -> Bool) -> #(List(a), List(a)) {
+  todo
+}
+
+pub fn partition(list: List(a), with categorise: fn(a) -> Bool) -> #(List(a), List(a)) {
+  todo
+}
+
+pub fn drop_while(in list: List(a), satisfying predicate: fn(a) -> Bool) -> List(a) {
+  todo
+}
+
+pub fn take_while(in list: List(a), satisfying predicate: fn(a) -> Bool) -> List(a) {
+  todo
+}
+
+pub fn chunk(in list: List(a), by f: fn(a) -> k) -> List(List(a)) {
+  todo
+}
+
+pub fn sized_chunk(in list: List(a), into count: Int) -> List(List(a)) {
+  todo
+}
+
+pub fn window_by_2(list: List(a)) -> List(#(a, a)) {
+  todo
+}
+
+pub fn max(over list: List(a), with compare: fn(a, a) -> Order) -> Result(a, Nil) {
+  todo
+}
+
+pub fn key_find(in keyword_list: List(#(k, v)), find desired_key: k) -> Result(v, Nil) {
+  todo
+}
+
+pub fn key_filter(in keyword_list: List(#(k, v)), find desired_key: k) -> List(v) {
+  todo
+}
+
+pub fn key_set(list: List(#(k, v)), key: k, value: v) -> List(#(k, v)) {
   todo
 }
