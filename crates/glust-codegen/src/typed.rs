@@ -102,6 +102,8 @@ fn generate_typed_module_inner(
         interfaces,
     );
     ctx.external_routing = external_routing.clone();
+    ctx.echo_file = echo_file(module);
+    ctx.line_starts = module.type_info.line_numbers.line_starts.clone();
 
     let mut out = Emitter::new();
 
@@ -146,6 +148,8 @@ fn generate_typed_module_inner(
     for ty in &module.definitions.custom_types {
         generate_custom_type(&mut out, ty, &ctx.current_module, &ctx)
             .context(at("type", &ty.name, ty.location))?;
+        out.newline();
+        generate_inspect_function(&mut out, ty, &ctx).context(at("type", &ty.name, ty.location))?;
         out.newline();
     }
 
@@ -1179,13 +1183,15 @@ fn expr_code(
         TypedExpr::Echo {
             expression,
             message,
+            type_,
+            location,
             ..
         } => {
             let value = match expression {
                 Some(expr) => Some(expr_to_rust(expr, generics, ctx)?),
                 None => None,
             };
-            echo_to_rust(value, message.as_deref(), generics, ctx)
+            echo_to_rust(value, type_, message.as_deref(), *location, generics, ctx)
         }
         TypedExpr::RecordUpdate {
             updated_record,
@@ -1400,32 +1406,300 @@ fn pipe_step_to_rust(
         TypedExpr::Echo {
             expression: None,
             message,
+            type_,
+            location,
             ..
-        } => echo_to_rust(Some(previous.to_string()), message.as_deref(), generics, ctx),
+        } => echo_to_rust(Some(previous.to_string()), type_, message.as_deref(), *location, generics, ctx),
         _ => expr_to_rust(step, generics, ctx),
     }
 }
 
-/// `echo value` prints the value to standard error and returns it.
+/// `echo value` prints the value to standard error and returns it, as Gleam
+/// does: the place (`src/app.gleam:12`) in grey and the message, then the
+/// value in Gleam's own text form (see `inspect_code`).
 fn echo_to_rust(
     value: Option<String>,
+    type_: &Type,
     message: Option<&TypedExpr>,
+    location: src_span::SrcSpan,
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
-    // A literal message goes into the format string; any other message is a
-    // `String` expression, printed through `{}`.
-    let (text, argument) = match message {
-        Some(TypedExpr::String { value, .. }) => (format!(" {value}"), String::new()),
-        Some(message) => (" {}".to_string(), format!(", {}", expr_to_rust(message, generics, ctx)?)),
-        None => (String::new(), String::new()),
+    let message = match message {
+        Some(message) => format!("Some(&{})", expr_to_rust(message, generics, ctx)?),
+        None => "None".to_string(),
     };
-    match value {
-        Some(value) => Ok(format!(
-            "{{\nlet __echo = {value};\neprintln!(\"__echo = {{__echo:?}}{text}\"{argument});\n__echo\n}}"
-        )),
-        None => Ok(format!("{{\neprintln!(\"{text}\"{argument});\n}}")),
+    let file = escape_string(&ctx.echo_file);
+    let line = line_of(&ctx.line_starts, location.start);
+    let Some(value) = value else {
+        return Ok(format!("crate::gleam_inspect::echo({file}, {line}, {message}, \"\")"));
+    };
+    let text = inspect_code("&__echo", type_, &HashMap::new(), 0, ctx)?;
+    Ok(format!(
+        "{{\nlet __echo = {value};\ncrate::gleam_inspect::echo({file}, {line}, {message}, &{text});\n__echo\n}}"
+    ))
+}
+
+/// The source file as Gleam's `echo` names it: relative to the project
+/// (`src/app.gleam`, `test/app_test.gleam`).
+fn echo_file(module: &TypedModule) -> String {
+    let path = module.type_info.src_path.as_str().replace('\\', "/");
+    for dir in ["src", "test", "dev"] {
+        if let Some(at) = path.rfind(&format!("/{dir}/")) {
+            return path[at + 1..].to_string();
+        }
+        if path.starts_with(&format!("{dir}/")) {
+            return path;
+        }
     }
+    format!("src/{}.gleam", module.name)
+}
+
+/// The 1-based line of a byte offset, from the offsets where lines start.
+fn line_of(line_starts: &[u32], offset: u32) -> u32 {
+    match line_starts.binary_search(&offset) {
+        Ok(index) => index as u32 + 1,
+        Err(index) => index.max(1) as u32,
+    }
+}
+
+/// Rust code for a `String`: Gleam's text form of the value that `value`
+/// (an expression of type `&R`, `R` the Rust type of `ty`) refers to, as
+/// `echo` prints it. Glust keeps a `Dict` and a list of pairs in the same
+/// Rust type, so the Gleam type decides. `inspectors` gives, for a type
+/// parameter in scope, the name of a `&dyn Fn(&T) -> String`; any other type
+/// variable, and any type with no Gleam form here, prints its Rust debug
+/// form as `//rust(...)`.
+fn inspect_code(
+    value: &str,
+    ty: &Type,
+    inspectors: &HashMap<u64, String>,
+    depth: usize,
+    ctx: &Context,
+) -> Result<String> {
+    const RT: &str = "crate::gleam_inspect";
+    let inner = |value: &str, ty: &Type| inspect_code(value, ty, inspectors, depth + 1, ctx);
+    let x = format!("__x{depth}");
+    match ty {
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => inspect_code(value, type_, inspectors, depth, ctx),
+            TypeVar::Generic { id } | TypeVar::Unbound { id } => Ok(match inspectors.get(id) {
+                Some(inspector) => format!("{inspector}({value})"),
+                None => format!("{RT}::rust({value})"),
+            }),
+        },
+        Type::Fn { arguments, .. } => Ok(format!("{RT}::function({})", arguments.len())),
+        Type::Tuple { elements, .. } => {
+            let items = elements
+                .iter()
+                .enumerate()
+                .map(|(i, element)| inner(&format!("&({value}).{i}"), element))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("{RT}::tuple(vec![{}])", items.join(", ")))
+        }
+        Type::Named {
+            name,
+            module,
+            arguments,
+            ..
+        } => {
+            if let Some(alias) = ctx.resolve_type_alias(name, module) {
+                return inspect_code(value, &alias.type_, inspectors, depth, ctx);
+            }
+            let argument = |i: usize| arguments.get(i).cloned().ok_or_else(|| anyhow::anyhow!("{name} needs a type argument"));
+            match (module.as_str(), name.as_str()) {
+                ("gleam", "Int") => Ok(format!("({value}).to_string()")),
+                ("gleam", "Float") => Ok(format!("{RT}::float(*({value}))")),
+                ("gleam", "String") => Ok(format!("{RT}::string({value})")),
+                ("gleam", "Bool") => Ok(format!("{RT}::bool(*({value}))")),
+                ("gleam", "Nil") => Ok("\"Nil\".to_string()".to_string()),
+                ("gleam", "BitArray") => Ok(format!("{RT}::bit_array({value})")),
+                ("gleam", "List") => {
+                    let item = argument(0)?;
+                    if is_named(&item, "gleam", "Int") {
+                        return Ok(format!("{RT}::int_list({value})"));
+                    }
+                    let each = inner(&x, &item)?;
+                    Ok(format!("{RT}::list(({value}).iter().map(|{x}| {each}).collect())"))
+                }
+                ("gleam/set", "Set") => {
+                    let each = inner(&x, &*argument(0)?)?;
+                    Ok(format!("{RT}::set(({value}).iter().map(|{x}| {each}).collect())"))
+                }
+                ("gleam/dict", "Dict") => {
+                    let (key, item) = (argument(0)?, argument(1)?);
+                    let numeric = is_named(&key, "gleam", "Int") || is_named(&key, "gleam", "Float");
+                    let (k, v) = (format!("__k{depth}"), format!("__v{depth}"));
+                    let key_text = inner(&k, &key)?;
+                    let item_text = inner(&v, &item)?;
+                    Ok(format!(
+                        "{RT}::dict(({value}).iter().map(|({k}, {v})| ({key_text}, {item_text})).collect(), {numeric})"
+                    ))
+                }
+                ("gleam", "Result") => {
+                    let ok = inner(&x, &*argument(0)?)?;
+                    let error = inner(&x, &*argument(1)?)?;
+                    Ok(format!(
+                        "match {value} {{ Ok({x}) => format!(\"Ok({{}})\", {ok}), Err({x}) => format!(\"Error({{}})\", {error}) }}"
+                    ))
+                }
+                ("gleam", "Option") | ("gleam/option", "Option") => {
+                    let some = inner(&x, &*argument(0)?)?;
+                    Ok(format!(
+                        "match {value} {{ Some({x}) => format!(\"Some({{}})\", {some}), None => \"None\".to_string() }}"
+                    ))
+                }
+                // Its variants print as Gleam's do (`Lt`, `Eq`, `Gt`).
+                ("gleam/order", "Order") => Ok(format!("format!(\"{{:?}}\", {value})")),
+                (m, _) if m == "gleam" || m.starts_with("gleam/") => Ok(format!("{RT}::rust({value})")),
+                // A custom type of a Gleam module: its own `__inspect_` function,
+                // given one inspector for each of its type arguments.
+                (m, n) => {
+                    let path = if m == ctx.current_module {
+                        format!("__inspect_{n}")
+                    } else {
+                        format!("crate::{}::__inspect_{n}", rust_module_name(m))
+                    };
+                    let mut call = format!("{path}({value}");
+                    for type_argument in arguments.iter() {
+                        let text = inner(&x, type_argument)?;
+                        call.push_str(&format!(", &|{x}| {text}"));
+                    }
+                    call.push(')');
+                    Ok(call)
+                }
+            }
+        }
+    }
+}
+
+/// Whether `ty` is the named type `module.name`, through type links.
+fn is_named(ty: &Type, module: &str, name: &str) -> bool {
+    match ty {
+        Type::Named { module: m, name: n, .. } => m.as_str() == module && n.as_str() == name,
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => is_named(type_, module, name),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `fn __inspect_Tree<T>(v: &Tree<T>, i_t: &dyn Fn(&T) -> String) -> String`:
+/// Gleam's text form of a custom type (see `inspect_code`). As on Erlang, a
+/// record prints its fields without labels: `Node(Leaf, 1)`.
+fn generate_inspect_function(
+    out: &mut Emitter,
+    ty: &gleam_core::ast::TypedCustomType,
+    ctx: &Context,
+) -> Result<()> {
+    let current_module = ctx.current_module.as_str();
+    let params = typed_params(&ty.typed_parameters);
+    let letters = ordered_params(&ty.typed_parameters, &params);
+    let inspectors: HashMap<u64, String> = params
+        .iter()
+        .map(|(id, letter)| (*id, format!("__i_{letter}")))
+        .collect();
+    let generic = if letters.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", letters.join(", "))
+    };
+    let mut arguments = vec![format!("__v: &{}{generic}", ty.name)];
+    for letter in &letters {
+        arguments.push(format!("__i_{letter}: &dyn Fn(&{letter}) -> String"));
+    }
+    let publicity = rust_visibility(ty.publicity);
+    out.push_line("#[allow(non_snake_case, dead_code, unused_variables)]");
+    out.push_line(format!(
+        "{publicity}fn __inspect_{}{generic}({}) -> String {{",
+        ty.name,
+        arguments.join(", ")
+    ));
+    {
+        let _indent = out.indent();
+        // A field read through a binding is a reference; a boxed field is a
+        // `&Box<T>`, read as `&**`.
+        let fields_of = |constructor: &gleam_core::ast::RecordConstructor<Arc<Type>>| -> Result<String> {
+            let boxing = constructor_boxing(current_module, &ty.name, &constructor.name, ctx);
+            let texts = constructor
+                .arguments
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    let binding = if boxing.get(i).copied().unwrap_or(false) {
+                        format!("&**__f{i}")
+                    } else {
+                        format!("__f{i}")
+                    };
+                    inspect_code(&binding, &arg.type_, &inspectors, 0, ctx)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!(
+                "crate::gleam_inspect::record({}, vec![{}])",
+                escape_string(&constructor.name),
+                texts.join(", ")
+            ))
+        };
+        let bindings = |constructor: &gleam_core::ast::RecordConstructor<Arc<Type>>, labelled: bool| {
+            let names = constructor
+                .arguments
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| match (&arg.label, labelled) {
+                    (Some((_, label)), true) => format!("{label}: __f{i}"),
+                    _ => format!("__f{i}"),
+                })
+                .collect::<Vec<_>>();
+            if labelled {
+                format!(" {{ {} }}", names.join(", "))
+            } else {
+                format!("({})", names.join(", "))
+            }
+        };
+        let all_labelled = |constructor: &gleam_core::ast::RecordConstructor<Arc<Type>>| {
+            constructor.arguments.iter().all(|arg| arg.label.is_some())
+        };
+        match ty.constructors.as_slice() {
+            // A struct (see `generate_custom_type`).
+            [constructor] if !constructor.arguments.is_empty() => {
+                let shape = if constructor.arguments.iter().all(|arg| arg.label.is_none()) {
+                    bindings(constructor, false)
+                } else {
+                    bindings(constructor, true)
+                };
+                out.push_line(format!("let {}{shape} = __v;", ty.name));
+                out.push_line(fields_of(constructor)?);
+            }
+            // An external type has no constructors.
+            [] => out.push_line("match *__v {}"),
+            constructors => {
+                out.push_line("match __v {");
+                {
+                    let _indent = out.indent();
+                    let units = constructors.iter().all(|c| c.arguments.is_empty());
+                    for constructor in constructors {
+                        let pattern = if constructor.arguments.is_empty() {
+                            String::new()
+                        } else if !units && all_labelled(constructor) {
+                            bindings(constructor, true)
+                        } else {
+                            bindings(constructor, false)
+                        };
+                        out.push_line(format!(
+                            "{}::{}{pattern} => {},",
+                            ty.name,
+                            constructor.name,
+                            fields_of(constructor)?
+                        ));
+                    }
+                }
+                out.push_line("}");
+            }
+        }
+    }
+    out.push_line("}");
+    Ok(())
 }
 
 /// A `match` subject. Rust reads `{` after a path in that place as the
@@ -3840,6 +4114,22 @@ mod tests {
     }
 
     #[test]
+    fn echo_prints_gleam_text() {
+        let code = compile(
+            "pub type Tree(a) {\n  Leaf\n  Node(left: Tree(a), value: a)\n}\n\npub fn show(t: Tree(String), xs: List(#(Int, Bool))) -> Tree(String) {\n  echo xs\n  echo t as \"tree\"\n}\n",
+        );
+        // The place as Gleam names it, and the value through Gleam's rules.
+        assert!(code.contains("crate::gleam_inspect::echo(\"src/main.gleam\", 7, None, &crate::gleam_inspect::list((&__echo).iter()"), "{code}");
+        assert!(code.contains("crate::gleam_inspect::tuple(vec![(&(__x0).0).to_string(), crate::gleam_inspect::bool(*(&(__x0).1))])"), "{code}");
+        assert!(code.contains("crate::gleam_inspect::echo(\"src/main.gleam\", 8, Some(&\"tree\".to_string()), &__inspect_Tree(&__echo, &|__x0| crate::gleam_inspect::string(__x0)));"), "{code}");
+        // Each custom type gets its own inspect function; a field that leads
+        // back to the type is boxed and read through the box.
+        assert!(code.contains("pub fn __inspect_Tree<T>(__v: &Tree<T>, __i_T: &dyn Fn(&T) -> String) -> String {"), "{code}");
+        assert!(code.contains("Tree::Leaf => crate::gleam_inspect::record(\"Leaf\", vec![]),"), "{code}");
+        assert!(code.contains("Tree::Node { left: __f0, value: __f1 } => crate::gleam_inspect::record(\"Node\", vec![__inspect_Tree(&**__f0, &|__x0| __i_T(__x0)), __i_T(__f1)]),"), "{code}");
+    }
+
+    #[test]
     fn generated_code_avoids_style_warnings() {
         let code = compile(
             "pub const limit = 3\n\npub type Who {\n  Agent(name: String)\n}\n\npub fn name(w: Who) -> String {\n  let Agent(name: name) = w\n  name\n}\n",
@@ -4175,7 +4465,7 @@ mod tests {
             code.contains("panic!(\"assertion failed: {}\", why)"),
             "{code}"
         );
-        assert!(code.contains("eprintln!(\"__echo = {__echo:?} {}\", why);"), "{code}");
+        assert!(code.contains("crate::gleam_inspect::echo(\"src/main.gleam\", 4, Some(&why), &(&__echo).to_string());"), "{code}");
         assert!(code.contains("todo!(\"{}\", why)"), "{code}");
     }
 

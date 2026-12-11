@@ -25,6 +25,7 @@ pub mod gleam_bytes_tree;
 pub mod gleam_dict;
 pub mod gleam_float;
 pub mod gleam_function;
+pub mod gleam_inspect;
 pub mod gleam_int;
 pub mod gleam_io;
 pub mod gleam_list;

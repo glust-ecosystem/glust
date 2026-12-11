@@ -65,6 +65,10 @@ pub(crate) struct Context {
     /// type, whose arms are `Rc<dyn Fn>`; its type parameters are then
     /// `'static` (see `typed::fn_case`).
     pub(crate) uses_dyn_fn: std::cell::Cell<bool>,
+    /// Where `echo` says it is: the module's source file as Gleam names it
+    /// (`src/app.gleam`) and the byte offset where each of its lines starts.
+    pub(crate) echo_file: String,
+    pub(crate) line_starts: Vec<u32>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -96,6 +100,8 @@ impl Context {
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
+            echo_file: String::new(),
+            line_starts: Vec::new(),
         };
 
         for targeted in &module.definitions {
@@ -136,6 +142,8 @@ impl Context {
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
+            echo_file: String::new(),
+            line_starts: Vec::new(),
         };
 
         for import in imports {
