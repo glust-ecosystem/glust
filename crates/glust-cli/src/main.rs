@@ -131,7 +131,7 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
 
     let build_dir = root.join(".glust");
     if build_dir.exists() {
-        fs::remove_dir_all(&build_dir)
+        retry_io(CLEAN_ATTEMPTS, || fs::remove_dir_all(&build_dir))
             .with_context(|| format!("clean previous build output at {build_dir}"))?;
     }
     let src_dir = build_dir.join("src");
@@ -893,5 +893,52 @@ mod config {
 
             toml::from_str(&content).with_context(|| format!("failed to parse {}", config_path))
         }
+    }
+}
+
+/// How many times to try deleting the old build output.
+const CLEAN_ATTEMPTS: u32 = 3;
+
+/// Run a file-system step again when it fails, up to `attempts` times.
+/// Network and FUSE file systems sometimes fail a large delete with a
+/// passing I/O error (EIO) that does not happen on the next try.
+fn retry_io<T>(attempts: u32, mut step: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tried = 1;
+    loop {
+        match step() {
+            Ok(value) => return Ok(value),
+            Err(err) if tried >= attempts => return Err(err),
+            Err(_) => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_io;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn retry_io_succeeds_after_passing_errors() {
+        let mut calls = 0;
+        let result = retry_io(3, || {
+            calls += 1;
+            if calls < 3 { Err(Error::new(ErrorKind::Other, "EIO")) } else { Ok(calls) }
+        });
+        assert_eq!(result.unwrap(), 3);
+    }
+
+    #[test]
+    fn retry_io_gives_up_after_the_last_attempt() {
+        let mut calls = 0;
+        let result: std::io::Result<()> = retry_io(3, || {
+            calls += 1;
+            Err(Error::new(ErrorKind::Other, "EIO"))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 3);
     }
 }
