@@ -214,3 +214,16 @@ pub fn key_filter(in keyword_list: List(#(k, v)), find desired_key: k) -> List(v
 pub fn key_set(list: List(#(k, v)), key: k, value: v) -> List(#(k, v)) {
   todo
 }
+
+pub type ContinueOrStop(a) {
+  Continue(a)
+  Stop(a)
+}
+
+pub fn fold_until(
+  over list: List(a),
+  from initial: acc,
+  with fun: fn(acc, a) -> ContinueOrStop(acc),
+) -> acc {
+  todo
+}

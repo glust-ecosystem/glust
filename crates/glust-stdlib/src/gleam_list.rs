@@ -405,3 +405,39 @@ mod added_tests {
         assert_eq!(key_set(vec![("a", 1)], "c", 4), vec![("a", 1), ("c", 4)]);
     }
 }
+
+/// Gleam's `list.ContinueOrStop`, for `fold_until`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContinueOrStop<A> {
+    Continue(A),
+    Stop(A),
+}
+
+pub fn fold_until<A, Acc>(
+    list: Vec<A>,
+    initial: Acc,
+    fun: impl Fn(Acc, A) -> ContinueOrStop<Acc>,
+) -> Acc {
+    let mut acc = initial;
+    for item in list {
+        match fun(acc, item) {
+            ContinueOrStop::Continue(next) => acc = next,
+            ContinueOrStop::Stop(last) => return last,
+        }
+    }
+    acc
+}
+
+#[cfg(test)]
+mod fold_until_tests {
+    use super::*;
+
+    #[test]
+    fn fold_until_stops_at_stop() {
+        let total = fold_until(vec![1, 2, 3, 4], 0, |acc, x| {
+            if x > 2 { ContinueOrStop::Stop(acc) } else { ContinueOrStop::Continue(acc + x) }
+        });
+        assert_eq!(total, 3);
+        assert_eq!(fold_until(Vec::<i64>::new(), 7, |a, _| ContinueOrStop::Continue(a)), 7);
+    }
+}
