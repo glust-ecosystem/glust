@@ -6,7 +6,7 @@
 //! never needs a heuristic hint. `use` also arrives here pre-desugared into a
 //! `Call` whose final argument is an `Fn` closure.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
@@ -569,13 +569,40 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         .filter_map(|arg| arg.get_variable_name().map(|n| n.to_string()))
         .collect();
     let outer_params = ctx.function_params.replace(params);
+    let mut tail_calls = HashSet::new();
+    if let Some((_, gleam_name)) = &function.name {
+        collect_tail_calls(
+            &function.body,
+            gleam_name,
+            &ctx.current_module,
+            function.arguments.len(),
+            &mut tail_calls,
+        );
+    }
+    let loops = !tail_calls.is_empty();
+    let outer_tail_calls = ctx.tail_calls.replace(tail_calls);
     let mut body = Emitter::new();
     ctx.block_start.set(None);
     let emitted = emit_statements(&mut body, &function.body, &mut generics, ctx);
+    ctx.tail_calls.replace(outer_tail_calls);
     let with_static = ctx.uses_dyn_fn.replace(outer_dyn_fn);
     ctx.function_params.replace(outer_params);
     let generic_decl = declare(with_static);
     emitted?;
+    // A function that calls itself in tail position runs as a loop: its
+    // arguments are kept in one tuple, unpacked at the top of each round,
+    // and a tail call refills the tuple and continues (see `tail_jump`).
+    let args = if loops {
+        args.into_iter()
+            .enumerate()
+            .map(|(i, (n, t))| if n == "_" { (format!("__d{i}"), t) } else { (n, t) })
+            .collect::<Vec<_>>()
+    } else {
+        args
+    };
+    if loops {
+        out.push_line("#[allow(unused_mut, unused_variables)]");
+    }
     out.push_line(format!(
         "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
         args.iter()
@@ -590,12 +617,100 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     {
         let _indent = out.indent();
         let body = body.finish();
-        if !body.is_empty() {
+        if loops {
+            let names = args.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+            let tuple = format!("({},)", names.join(", "));
+            out.push_line(format!("let mut __args = {tuple};"));
+            out.push_line("loop {");
+            out.push_line(format!("let {tuple} = __args;"));
+            out.push_line("return {");
+            out.push_line(body);
+            out.push_line("};");
+            out.push_line("}");
+        } else if !body.is_empty() {
             out.push_line(body);
         }
     }
     out.push_line("}");
     Ok(())
+}
+
+/// Record in `calls` the offset of each call to `function` (of module
+/// `module`, with `arity` arguments) that is in tail position in `body`:
+/// the last expression, through `case` arms and blocks, never inside a
+/// closure or a `use` callback.
+fn collect_tail_calls(
+    body: &[TypedStatement],
+    function: &str,
+    module: &str,
+    arity: usize,
+    calls: &mut HashSet<u32>,
+) {
+    if let Some(Statement::Expression(last)) = body.last() {
+        collect_tail_call(last, function, module, arity, calls);
+    }
+}
+
+fn collect_tail_call(
+    expr: &TypedExpr,
+    function: &str,
+    module: &str,
+    arity: usize,
+    calls: &mut HashSet<u32>,
+) {
+    match expr {
+        TypedExpr::Call {
+            fun,
+            arguments,
+            location,
+            ..
+        } => {
+            if let TypedExpr::Var { constructor, .. } = fun.as_ref() {
+                if let gleam_core::type_::ValueConstructorVariant::ModuleFn {
+                    module: m,
+                    name: n,
+                    ..
+                } = &constructor.variant
+                {
+                    if m.as_str() == module && n.as_str() == function && arguments.len() == arity {
+                        calls.insert(location.start);
+                    }
+                }
+            }
+        }
+        TypedExpr::Case { clauses, .. } => {
+            for clause in clauses {
+                collect_tail_call(&clause.then, function, module, arity, calls);
+            }
+        }
+        TypedExpr::Block { statements, .. } => {
+            collect_tail_calls(statements, function, module, arity, calls)
+        }
+        _ => {}
+    }
+}
+
+/// A tail call of the function to itself: compute every argument first
+/// (they may read the current ones), then refill `__args` and go round the
+/// loop again. Arguments are passed as they are, so their types stay those
+/// of the parameters.
+fn tail_jump(
+    arguments: &[CallArg<TypedExpr>],
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let mut out = Emitter::new();
+    out.push_line("{");
+    let mut names = Vec::new();
+    for (i, argument) in arguments.iter().enumerate() {
+        let value = render_arg(argument, generics, ctx)?;
+        out.push_line(format!("let __next{i} = {value};"));
+        names.push(format!("__next{i}"));
+    }
+    out.push_line(format!("__args = ({},);", names.join(", ")));
+    out.push_line("continue;");
+    out.push_line("}");
+    Ok(out.finish_inline())
 }
 
 /// Collect the generic type-variable ids mentioned in a function's signature,
@@ -1141,8 +1256,14 @@ fn expr_code(
             fun,
             arguments,
             type_,
+            location,
             ..
-        } => render_call(fun, arguments, type_, generics, ctx),
+        } => {
+            if ctx.tail_calls.borrow().contains(&location.start) {
+                return tail_jump(arguments, generics, ctx);
+            }
+            render_call(fun, arguments, type_, generics, ctx)
+        }
         TypedExpr::BinOp {
             operator,
             left,
@@ -4254,6 +4375,25 @@ mod tests {
             "pub fn each_ok(items: List(a), check: fn(a) -> Bool) -> Bool {\n  case items {\n    [] -> True\n    [x, ..rest] -> check(x) && each_ok(rest, check)\n  }\n}\n",
         );
         assert!(!code.contains("let __f = check"), "{code}");
+    }
+
+    #[test]
+    fn a_self_tail_call_becomes_a_loop() {
+        let code = compile(
+            "pub fn count(n: Int, acc: Int) -> Int {\n  case n {\n    0 -> acc\n    _ -> count(n - 1, acc + 1)\n  }\n}\n",
+        );
+        assert!(code.contains("let mut __args = (n, acc,);"), "{code}");
+        assert!(code.contains("__args = (__next0, __next1,);"), "{code}");
+        assert!(code.contains("continue;"), "{code}");
+    }
+
+    #[test]
+    fn a_call_that_is_not_in_tail_position_stays_a_call() {
+        let code = compile(
+            "pub fn depth(n: Int) -> Int {\n  case n {\n    0 -> 0\n    _ -> 1 + depth(n - 1)\n  }\n}\n",
+        );
+        assert!(!code.contains("loop {"), "{code}");
+        assert!(code.contains("depth(n - 1i64)"), "{code}");
     }
 
     #[test]

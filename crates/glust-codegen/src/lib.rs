@@ -74,6 +74,10 @@ pub(crate) struct Context {
     /// (see `typed::function_argument`); a recursive call that wrapped one
     /// would never stop instantiating.
     pub(crate) function_params: std::cell::RefCell<HashSet<String>>,
+    /// Where the function being generated calls itself in tail position
+    /// (call offsets). Such a call becomes a jump to the top of a loop
+    /// (see `typed::tail_jump`), so deep Gleam recursion needs no stack.
+    pub(crate) tail_calls: std::cell::RefCell<HashSet<u32>>,
     /// Where `echo` says it is: the module's source file as Gleam names it
     /// (`src/app.gleam`) and the byte offset where each of its lines starts.
     pub(crate) echo_file: String,
@@ -111,6 +115,7 @@ impl Context {
             uses_dyn_fn: std::cell::Cell::new(false),
             callee: std::cell::Cell::new(false),
             function_params: std::cell::RefCell::new(HashSet::new()),
+            tail_calls: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
         };
@@ -155,6 +160,7 @@ impl Context {
             uses_dyn_fn: std::cell::Cell::new(false),
             callee: std::cell::Cell::new(false),
             function_params: std::cell::RefCell::new(HashSet::new()),
+            tail_calls: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
         };
