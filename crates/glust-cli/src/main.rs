@@ -511,8 +511,14 @@ fn transpile_package(
     // importable by user code.
     let extra = glust_parser::infer_stdlib_interfaces()?;
 
-    match glust_parser::infer_packages_with(sources, &extra) {
-        Ok(modules) => {
+    match glust_parser::infer_packages_with_warnings(sources, &extra) {
+        Ok((modules, warnings)) => {
+            // Show Gleam's own warnings, as `gleam build` does. Without this
+            // an unused import was never reported, and an unused variable
+            // only showed up later as a rustc warning on generated code.
+            for warning in &warnings {
+                eprint!("{warning}");
+            }
             let extra: std::collections::HashMap<_, _> = extra
                 .into_iter()
                 .map(|(name, interface)| (name.to_string(), interface))

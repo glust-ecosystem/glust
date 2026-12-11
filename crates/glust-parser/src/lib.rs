@@ -94,6 +94,18 @@ pub fn infer_packages_with(
     sources: &[(Utf8PathBuf, Utf8PathBuf)],
     extra: &im::HashMap<EcoString, ModuleInterface>,
 ) -> Result<Vec<(String, TypedModule)>> {
+    infer_packages_with_warnings(sources, extra).map(|(modules, _)| modules)
+}
+
+/// Like [`infer_packages_with`], but also returns Gleam's own warnings
+/// (unused imports, variables and values, deprecated calls, ...), each
+/// rendered the way `gleam build` prints it. Callers decide whether to show
+/// them; [`infer_packages_with`] drops them.
+pub fn infer_packages_with_warnings(
+    sources: &[(Utf8PathBuf, Utf8PathBuf)],
+    extra: &im::HashMap<EcoString, ModuleInterface>,
+) -> Result<(Vec<(String, TypedModule)>, Vec<String>)> {
+    let (emitter, collected) = WarningEmitter::vector();
     let ids = UniqueIdGenerator::new();
     let config = PackageConfig {
         name: "glust".into(),
@@ -122,7 +134,7 @@ pub fn infer_packages_with(
         module.name = name.clone().into();
         let src = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path))?;
-        remaining.push((name, module, src));
+        remaining.push((name, module, src, path.clone()));
     }
 
     // Repeatedly infer modules whose imports have all been resolved; a module
@@ -132,19 +144,21 @@ pub fn infer_packages_with(
         let mut progress = false;
         let mut next = Vec::new();
 
-        for (name, module, src) in remaining {
+        for (name, module, src, path) in remaining {
             let imports = module_imports(&module);
             if imports
                 .iter()
                 .all(|import| importable_modules.contains_key(import.as_str()))
             {
-                let typed = infer_module(&ids, &config, &importable_modules, module, &src)?;
+                let warnings = TypeWarningEmitter::new(path.clone(), src.as_str().into(), emitter.clone());
+                let typed =
+                    infer_module(&ids, &config, &importable_modules, module, &src, &path, &warnings)?;
                 let interface = typed.type_info.clone();
                 let _ = importable_modules.insert(name.clone().into(), interface);
                 inferred.push((name, typed));
                 progress = true;
             } else {
-                next.push((name, module, src));
+                next.push((name, module, src, path));
             }
         }
 
@@ -153,7 +167,7 @@ pub fn infer_packages_with(
             // missing dependency is easy to tell apart from a cycle.
             let stuck = next
                 .iter()
-                .map(|(name, module, _)| {
+                .map(|(name, module, _, _)| {
                     let waiting = module_imports(module)
                         .into_iter()
                         .filter(|import| !importable_modules.contains_key(import.as_str()))
@@ -171,7 +185,12 @@ pub fn infer_packages_with(
         remaining = next;
     }
 
-    Ok(inferred)
+    let warnings = collected
+        .take()
+        .iter()
+        .map(|warning| warning.to_pretty_string())
+        .collect();
+    Ok((inferred, warnings))
 }
 
 /// Infer the `ModuleInterface`s of Glust's stdlib (`gleam/list`, ...).
@@ -227,23 +246,21 @@ fn infer_module(
     importable_modules: &im::HashMap<EcoString, ModuleInterface>,
     module: UntypedModule,
     src: &str,
+    path: &Utf8PathBuf,
+    warnings: &TypeWarningEmitter,
 ) -> Result<TypedModule> {
     ModuleAnalyzerConstructor::<()> {
         target: Target::Erlang,
         ids,
         origin: Origin::Src,
         importable_modules,
-        warnings: &TypeWarningEmitter::null(),
+        warnings,
         direct_dependencies: &Default::default(),
         dev_dependencies: &Default::default(),
         target_support: gleam_core::analyse::TargetSupport::Enforced,
         package_config: config,
     }
-    .infer_module(
-        module,
-        LineNumbers::new(src),
-        camino::Utf8PathBuf::from("module.gleam"),
-    )
+    .infer_module(module, LineNumbers::new(src), path.clone())
     .into_result()
     .map_err(|errors| {
         anyhow::anyhow!(
@@ -282,7 +299,7 @@ pub fn parse_and_infer(path: &Utf8PathBuf) -> Result<TypedModule> {
     let mut importable_modules = im::HashMap::new();
     let _ = importable_modules.insert(PRELUDE_MODULE_NAME.into(), build_prelude(&ids));
 
-    infer_module(&ids, &config, &importable_modules, module, &src)
+    infer_module(&ids, &config, &importable_modules, module, &src, path, &TypeWarningEmitter::null())
 }
 
 /// FFI Detection and Resolution
@@ -545,6 +562,34 @@ pub mod ffi {
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
+
+    /// Gleam's own warnings come back from inference, with the real file
+    /// path; they used to be dropped (local patch 0038).
+    #[test]
+    fn returns_gleam_warnings() {
+        let root = Utf8PathBuf::from_path_buf(
+            std::env::temp_dir().join(format!("glust-warnings-{}", std::process::id())),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let path = root.join("src/noisy.gleam");
+        std::fs::write(
+            &path,
+            "import gleam/list\n\npub fn main() {\n  let unused = 1\n  Nil\n}\n",
+        )
+        .unwrap();
+        let extra = super::infer_stdlib_interfaces().unwrap();
+        let (modules, warnings) =
+            super::infer_packages_with_warnings(&[(path.clone(), root.clone())], &extra).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("Unused imported module"), "{}", warnings[0]);
+        assert!(warnings[0].contains("noisy.gleam:1:1"), "{}", warnings[0]);
+        assert!(warnings[1].contains("Unused variable"), "{}", warnings[1]);
+        // The plain function still drops them.
+        assert!(super::infer_packages_with(&[], &extra).unwrap().is_empty());
+    }
 
     #[test]
     fn infers_module_without_imports() {
