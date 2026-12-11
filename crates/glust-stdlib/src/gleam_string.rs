@@ -242,3 +242,24 @@ mod added_tests {
 pub fn inspect<T: std::fmt::Debug>(term: T) -> String {
     crate::gleam_inspect::rust(&term)
 }
+
+/// Gleam's `string.pop_grapheme`: the first grapheme and the rest. Like
+/// `to_graphemes` here, a grapheme is one `char`, so a letter followed by
+/// a combining mark comes out as two.
+pub fn pop_grapheme(string: String) -> Result<(String, String), ()> {
+    let mut chars = string.chars();
+    let first = chars.next().ok_or(())?;
+    Ok((first.to_string(), chars.as_str().to_string()))
+}
+
+#[cfg(test)]
+mod pop_grapheme_tests {
+    use super::*;
+
+    #[test]
+    fn pop_grapheme_splits_off_the_first() {
+        assert_eq!(pop_grapheme("abc".into()), Ok(("a".into(), "bc".into())));
+        assert_eq!(pop_grapheme("é!".into()), Ok(("é".into(), "!".into())));
+        assert_eq!(pop_grapheme(String::new()), Err(()));
+    }
+}

@@ -132,3 +132,7 @@ pub fn crop(from string: String, before substring: String) -> String {
 pub fn inspect(term: anything) -> String {
   todo
 }
+
+pub fn pop_grapheme(string: String) -> Result(#(String, String), Nil) {
+  todo
+}
