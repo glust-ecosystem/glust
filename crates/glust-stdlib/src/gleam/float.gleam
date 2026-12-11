@@ -1,3 +1,5 @@
+import gleam/order.{type Order}
+
 pub fn add(a: Float, b: Float) -> Float {
   a +. b
 }
@@ -38,5 +40,53 @@ pub fn truncate(x: Float) -> Int {
 }
 
 pub fn absolute_value(x: Float) -> Float {
+  todo
+}
+
+pub fn parse(string: String) -> Result(Float, Nil) {
+  todo
+}
+
+pub fn compare(a: Float, with b: Float) -> Order {
+  todo
+}
+
+pub fn min(a: Float, b: Float) -> Float {
+  todo
+}
+
+pub fn max(a: Float, b: Float) -> Float {
+  todo
+}
+
+pub fn clamp(x: Float, min min_bound: Float, max max_bound: Float) -> Float {
+  todo
+}
+
+pub fn negate(x: Float) -> Float {
+  todo
+}
+
+pub fn sum(numbers: List(Float)) -> Float {
+  todo
+}
+
+pub fn product(numbers: List(Float)) -> Float {
+  todo
+}
+
+pub fn power(base: Float, of exponent: Float) -> Result(Float, Nil) {
+  todo
+}
+
+pub fn square_root(x: Float) -> Result(Float, Nil) {
+  todo
+}
+
+pub fn modulo(dividend: Float, by divisor: Float) -> Result(Float, Nil) {
+  todo
+}
+
+pub fn loosely_equals(a: Float, with b: Float, tolerating tolerance: Float) -> Bool {
   todo
 }

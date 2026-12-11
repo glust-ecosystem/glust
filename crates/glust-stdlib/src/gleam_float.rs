@@ -63,3 +63,112 @@ mod tests {
         assert_eq!(super::to_string(super::ceiling(-0.5)), "-0.0");
     }
 }
+
+/// Gleam's `float.parse` on Erlang: a sign, digits, a dot, digits, and an
+/// optional exponent. `"1"`, `".5"` and `"1."` are errors, as there.
+pub fn parse(string: String) -> Result<f64, ()> {
+    let body = string.strip_prefix(['-', '+']).unwrap_or(&string);
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(at) => (&body[..at], Some(&body[at + 1..])),
+        None => (body, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let well_formed = match mantissa.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => false,
+    } && exponent.map_or(true, |e| digits(e.strip_prefix(['-', '+']).unwrap_or(e)));
+    if well_formed {
+        string.parse::<f64>().map_err(|_| ())
+    } else {
+        Err(())
+    }
+}
+
+pub fn compare(a: f64, b: f64) -> crate::gleam_order::Order {
+    if a < b {
+        crate::gleam_order::Order::Lt
+    } else if a > b {
+        crate::gleam_order::Order::Gt
+    } else {
+        crate::gleam_order::Order::Eq
+    }
+}
+
+pub fn min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp(x: f64, min_bound: f64, max_bound: f64) -> f64 {
+    min(max(x, min_bound), max_bound)
+}
+
+pub fn negate(x: f64) -> f64 {
+    -x
+}
+
+pub fn sum(numbers: Vec<f64>) -> f64 {
+    numbers.into_iter().fold(0.0, |a, b| a + b)
+}
+
+pub fn product(numbers: Vec<f64>) -> f64 {
+    numbers.into_iter().fold(1.0, |a, b| a * b)
+}
+
+/// An error where Gleam gives one: a negative base with a fractional
+/// exponent, or zero to a negative power.
+pub fn power(base: f64, exponent: f64) -> Result<f64, ()> {
+    let fractional = exponent.fract() != 0.0;
+    if (base < 0.0 && fractional) || (base == 0.0 && exponent < 0.0) {
+        Err(())
+    } else {
+        Ok(base.powf(exponent))
+    }
+}
+
+pub fn square_root(x: f64) -> Result<f64, ()> {
+    power(x, 0.5)
+}
+
+/// The remainder with the sign of the divisor, as Gleam's `float.modulo`.
+pub fn modulo(dividend: f64, divisor: f64) -> Result<f64, ()> {
+    if divisor == 0.0 {
+        Err(())
+    } else {
+        Ok(dividend - divisor * (dividend / divisor).floor())
+    }
+}
+
+pub fn loosely_equals(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+#[cfg(test)]
+mod added_tests {
+    use super::*;
+
+    #[test]
+    fn functions_added_in_patch_0061() {
+        assert_eq!(parse("1.5".into()), Ok(1.5));
+        assert_eq!(parse("-0.25e2".into()), Ok(-25.0));
+        assert_eq!(parse("1".into()), Err(()));
+        assert_eq!(parse(".5".into()), Err(()));
+        assert_eq!(parse("1.".into()), Err(()));
+        assert_eq!(sum(vec![1.5, 2.0]), 3.5);
+        assert_eq!(product(vec![]), 1.0);
+        assert_eq!(clamp(5.0, 0.0, 2.0), 2.0);
+        assert_eq!(power(2.0, 3.0), Ok(8.0));
+        assert_eq!(power(-8.0, 0.5), Err(()));
+        assert_eq!(power(0.0, -1.0), Err(()));
+        assert_eq!(square_root(4.0), Ok(2.0));
+        assert_eq!(square_root(-1.0), Err(()));
+        assert_eq!(modulo(-5.0, 3.0), Ok(1.0));
+        assert_eq!(modulo(5.0, -3.0), Ok(-1.0));
+        assert_eq!(modulo(1.0, 0.0), Err(()));
+        assert!(loosely_equals(0.1 + 0.2, 0.3, 0.0001));
+        assert!(matches!(compare(1.0, 2.0), crate::gleam_order::Order::Lt));
+    }
+}
