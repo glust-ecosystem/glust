@@ -28,11 +28,16 @@ pub fn parse_file(path: &Utf8PathBuf) -> Result<Parsed> {
         .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path))?;
     match gleam_parse_module(path.clone(), &src, &WarningEmitter::null()) {
         Ok(parsed) => Ok(parsed),
+        // Render the error as `gleam build` does: the file, line and column,
+        // the source line and a hint.
         Err(error) => bail!(
-            "failed to parse {} at byte {}: {:?}",
-            path,
-            error.location.start,
-            error.error
+            "{}",
+            gleam_core::Error::Parse {
+                path: path.clone(),
+                src: src.into(),
+                error: Box::new(error),
+            }
+            .pretty_string()
         ),
     }
 }
@@ -249,7 +254,7 @@ fn infer_module(
     path: &Utf8PathBuf,
     warnings: &TypeWarningEmitter,
 ) -> Result<TypedModule> {
-    ModuleAnalyzerConstructor::<()> {
+    let outcome = ModuleAnalyzerConstructor::<()> {
         target: Target::Erlang,
         ids,
         origin: Origin::Src,
@@ -260,18 +265,29 @@ fn infer_module(
         target_support: gleam_core::analyse::TargetSupport::Enforced,
         package_config: config,
     }
-    .infer_module(module, LineNumbers::new(src), path.clone())
-    .into_result()
-    .map_err(|errors| {
-        anyhow::anyhow!(
-            "type analysis failed:\n{}",
-            errors
-                .into_iter()
-                .map(|e| format!("  - {e:?}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    })
+    .infer_module(module, LineNumbers::new(src), path.clone());
+    let (names, errors) = match outcome {
+        gleam_core::build::Outcome::Ok(module) => return Ok(module),
+        gleam_core::build::Outcome::PartialFailure(module, errors) => (module.names, errors),
+        gleam_core::build::Outcome::TotalFailure(errors) => (Default::default(), errors),
+    };
+    // Render the errors as `gleam build` does (file, line, column, source
+    // and hint), not as Rust debug output with byte offsets.
+    let mut failed_modules = std::collections::HashMap::new();
+    let _ = failed_modules.insert(
+        EcoString::from(path.as_str()),
+        gleam_core::error::FailedModule {
+            path: path.clone(),
+            src: src.into(),
+            errors,
+            names: Box::new(names),
+        },
+    );
+    let error = gleam_core::Error::Type {
+        skipped_modules: Vec::new(),
+        failed_modules,
+    };
+    bail!("type analysis failed:\n{}", error.pretty_string())
 }
 
 /// Parse and type-check a `.gleam` file, returning the typed AST.
@@ -562,6 +578,29 @@ pub mod ffi {
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
+
+    /// Parse and type errors read as `gleam build` prints them: file, line,
+    /// column and source, not Rust debug output with byte offsets (0039).
+    #[test]
+    fn errors_read_like_gleam() {
+        let root = Utf8PathBuf::from_path_buf(
+            std::env::temp_dir().join(format!("glust-errors-{}", std::process::id())),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let typed = root.join("src/typed.gleam");
+        std::fs::write(&typed, "pub fn main() {\n  ids.x\n}\n").unwrap();
+        let parse = root.join("src/broken.gleam");
+        std::fs::write(&parse, "pub fn main( {\n  1\n}\n").unwrap();
+        let type_error = super::infer_package(&[typed.clone()], &root).unwrap_err().to_string();
+        let parse_error = super::parse_file(&parse).unwrap_err().to_string();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(type_error.contains("error: Unknown module"), "{type_error}");
+        assert!(type_error.contains("typed.gleam:2:3"), "{type_error}");
+        assert!(!type_error.contains("SrcSpan"), "{type_error}");
+        assert!(parse_error.contains("error: Syntax error"), "{parse_error}");
+        assert!(parse_error.contains("broken.gleam:1:14"), "{parse_error}");
+    }
 
     /// Gleam's own warnings come back from inference, with the real file
     /// path; they used to be dropped (local patch 0038).
