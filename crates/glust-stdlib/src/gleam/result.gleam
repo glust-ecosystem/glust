@@ -14,7 +14,7 @@ pub fn then(result: Result(a, e), fun: fn(a) -> Result(b, e)) -> Result(b, e) {
   todo
 }
 
-pub fn unwrap(result: Result(a, e), default: a) -> a {
+pub fn unwrap(result: Result(a, e), or default: a) -> a {
   todo
 }
 
@@ -57,7 +57,7 @@ pub fn unwrap_both(result: Result(a, a)) -> a {
   todo
 }
 
-pub fn unwrap_error(result: Result(a, e), default: e) -> e {
+pub fn unwrap_error(result: Result(a, e), or default: e) -> e {
   todo
 }
 
@@ -81,5 +81,10 @@ pub fn try_recover(
   result: Result(a, e),
   with fun: fn(e) -> Result(a, f),
 ) -> Result(a, f) {
+  todo
+}
+
+/// As in Gleam: both lists come out in reverse order.
+pub fn partition(results: List(Result(a, e))) -> #(List(a), List(e)) {
   todo
 }

@@ -31,3 +31,15 @@ pub fn max(a: Order, b: Order) -> Order {
 pub fn min(a: Order, b: Order) -> Order {
   todo
 }
+
+pub fn break_tie(in order: Order, with other: Order) -> Order {
+  todo
+}
+
+pub fn lazy_break_tie(in order: Order, with comparison: fn() -> Order) -> Order {
+  todo
+}
+
+pub fn reverse(orderer: fn(a, a) -> Order) -> fn(a, a) -> Order {
+  todo
+}

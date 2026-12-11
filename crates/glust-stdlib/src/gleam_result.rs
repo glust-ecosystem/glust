@@ -111,3 +111,28 @@ mod added_tests {
         assert_eq!(try_recover::<i64, (), ()>(Err(()), |_| Ok(9)), Ok(9));
     }
 }
+
+/// Gleam's `result.partition`: values and errors, each in reverse order,
+/// as gleam_stdlib documents.
+pub fn partition<T, E>(results: Vec<Result<T, E>>) -> (Vec<T>, Vec<E>) {
+    let mut oks = Vec::new();
+    let mut errors = Vec::new();
+    for result in results.into_iter().rev() {
+        match result {
+            Ok(value) => oks.push(value),
+            Err(error) => errors.push(error),
+        }
+    }
+    (oks, errors)
+}
+
+#[cfg(test)]
+mod partition_tests {
+    use super::*;
+
+    #[test]
+    fn partition_reverses_both_lists() {
+        let results: Vec<Result<i64, &str>> = vec![Ok(1), Err("a"), Err("b"), Ok(2)];
+        assert_eq!(partition(results), (vec![2, 1], vec!["b", "a"]));
+    }
+}

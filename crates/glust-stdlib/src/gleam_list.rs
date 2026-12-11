@@ -466,3 +466,86 @@ mod transpose_tests {
         assert_eq!(transpose(Vec::<Vec<i64>>::new()), Vec::<Vec<i64>>::new());
     }
 }
+
+/// Gleam's `list.map_fold`: maps and folds in one pass.
+pub fn map_fold<T, A, U>(list: Vec<T>, initial: A, fun: impl Fn(A, T) -> (A, U)) -> (A, Vec<U>) {
+    let mut acc = initial;
+    let mut mapped = Vec::with_capacity(list.len());
+    for item in list {
+        let (next, value) = fun(acc, item);
+        acc = next;
+        mapped.push(value);
+    }
+    (acc, mapped)
+}
+
+/// Gleam's `list.window`: every run of `n` neighbours; empty when `n <= 0`.
+pub fn window<T: Clone>(list: Vec<T>, n: i64) -> Vec<Vec<T>> {
+    if n <= 0 {
+        return Vec::new();
+    }
+    list.windows(n as usize).map(|w| w.to_vec()).collect()
+}
+
+/// Gleam's `list.combination_pairs`: each pair once, in list order.
+pub fn combination_pairs<T: Clone>(items: Vec<T>) -> Vec<(T, T)> {
+    let mut pairs = Vec::new();
+    for (i, first) in items.iter().enumerate() {
+        for second in &items[i + 1..] {
+            pairs.push((first.clone(), second.clone()));
+        }
+    }
+    pairs
+}
+
+/// Gleam's `list.key_pop`: the first value for `key` and the list without it.
+pub fn key_pop<K: PartialEq, V>(list: Vec<(K, V)>, key: K) -> Result<(V, Vec<(K, V)>), ()> {
+    let mut list = list;
+    match list.iter().position(|(k, _)| *k == key) {
+        Some(index) => {
+            let (_, value) = list.remove(index);
+            Ok((value, list))
+        }
+        None => Err(()),
+    }
+}
+
+/// Gleam's `list.interleave`: the transpose, flattened.
+pub fn interleave<T: Clone>(list: Vec<Vec<T>>) -> Vec<T> {
+    transpose(list).into_iter().flatten().collect()
+}
+
+/// Gleam's `list.strict_zip`: `Error(Nil)` when the lengths differ.
+pub fn strict_zip<A, B>(list: Vec<A>, other: Vec<B>) -> Result<Vec<(A, B)>, ()> {
+    if list.len() != other.len() {
+        return Err(());
+    }
+    Ok(list.into_iter().zip(other).collect())
+}
+
+/// Gleam's `list.try_each`: stops at the first error.
+pub fn try_each<T, U, E>(list: Vec<T>, fun: impl Fn(T) -> Result<U, E>) -> Result<(), E> {
+    for item in list {
+        fun(item)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod everyday_list_tests {
+    use super::*;
+
+    #[test]
+    fn everyday_list_helpers() {
+        assert_eq!(map_fold(vec![1, 2, 3], 0, |acc, x| (acc + x, x * 2)), (6, vec![2, 4, 6]));
+        assert_eq!(window(vec![1, 2, 3, 4], 3), vec![vec![1, 2, 3], vec![2, 3, 4]]);
+        assert_eq!(window(vec![1, 2], 3), Vec::<Vec<i64>>::new());
+        assert_eq!(window(vec![1, 2], 0), Vec::<Vec<i64>>::new());
+        assert_eq!(combination_pairs(vec![1, 2, 3]), vec![(1, 2), (1, 3), (2, 3)]);
+        assert_eq!(key_pop(vec![("a", 1), ("b", 2)], "b"), Ok((2, vec![("a", 1)])));
+        assert_eq!(key_pop(vec![("a", 1)], "z"), Err(()));
+        assert_eq!(interleave(vec![vec![1, 2], vec![10, 20, 30]]), vec![1, 10, 2, 20, 30]);
+        assert_eq!(strict_zip(vec![1, 2], vec!["x"]), Err(()));
+        assert_eq!(try_each(vec![1, 2, 3], |x| if x < 3 { Ok(()) } else { Err(x) }), Err(3));
+    }
+}

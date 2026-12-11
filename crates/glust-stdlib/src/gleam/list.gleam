@@ -231,3 +231,35 @@ pub fn fold_until(
 pub fn transpose(list_of_lists: List(List(a))) -> List(List(a)) {
   todo
 }
+
+pub fn map_fold(
+  over list: List(a),
+  from initial: acc,
+  with fun: fn(acc, a) -> #(acc, b),
+) -> #(acc, List(b)) {
+  todo
+}
+
+pub fn window(list: List(a), by n: Int) -> List(List(a)) {
+  todo
+}
+
+pub fn combination_pairs(items: List(a)) -> List(#(a, a)) {
+  todo
+}
+
+pub fn key_pop(list: List(#(k, v)), key: k) -> Result(#(v, List(#(k, v))), Nil) {
+  todo
+}
+
+pub fn interleave(list: List(List(a))) -> List(a) {
+  todo
+}
+
+pub fn strict_zip(list: List(a), with other: List(b)) -> Result(List(#(a, b)), Nil) {
+  todo
+}
+
+pub fn try_each(over list: List(a), with fun: fn(a) -> Result(b, e)) -> Result(Nil, e) {
+  todo
+}

@@ -59,3 +59,37 @@ pub fn min(a: Order, b: Order) -> Order {
         _ => Order::Gt,
     }
 }
+
+/// Gleam's `order.break_tie`: `other` decides only when `order` is `Eq`.
+pub fn break_tie(order: Order, other: Order) -> Order {
+    match order {
+        Order::Eq => other,
+        _ => order,
+    }
+}
+
+pub fn lazy_break_tie(order: Order, comparison: impl Fn() -> Order) -> Order {
+    match order {
+        Order::Eq => comparison(),
+        _ => order,
+    }
+}
+
+/// Gleam's `order.reverse`: the same comparison with its arguments swapped.
+pub fn reverse<A>(orderer: impl Fn(A, A) -> Order) -> impl Fn(A, A) -> Order {
+    move |a, b| orderer(b, a)
+}
+
+#[cfg(test)]
+mod tie_tests {
+    use super::*;
+
+    #[test]
+    fn ties_and_reversal() {
+        assert_eq!(break_tie(Order::Eq, Order::Lt), Order::Lt);
+        assert_eq!(break_tie(Order::Gt, Order::Lt), Order::Gt);
+        assert_eq!(lazy_break_tie(Order::Eq, || Order::Gt), Order::Gt);
+        let by_number = |a: i64, b: i64| if a < b { Order::Lt } else if a > b { Order::Gt } else { Order::Eq };
+        assert_eq!(reverse(by_number)(1, 2), Order::Gt);
+    }
+}
