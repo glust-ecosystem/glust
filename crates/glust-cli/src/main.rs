@@ -810,15 +810,10 @@ fn module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
     relative.replace('/', "_")
 }
 
-/// The Rust module name for a Gleam module path, matching the codegen.
-/// `lib` is renamed because `lib.rs` is the crate root and `main` because
-/// `src/main.rs` is the binary crate root.
+/// The Rust module name for a Gleam module path: the codegen's own rule
+/// (`lib`, `main` and Rust keywords are renamed), so the two never differ.
 fn rust_module_name(module: &str) -> String {
-    match module {
-        "lib" => "crate_lib".to_string(),
-        "main" => "crate_main".to_string(),
-        _ => module.to_string(),
-    }
+    glust_codegen::rust_module_name(module)
 }
 
 /// Configuration module for glust.toml

@@ -80,6 +80,9 @@ pub fn rust_module_name(module: &str) -> String {
     match module {
         "lib" => "crate_lib".to_string(),
         "main" => "crate_main".to_string(),
+        // `src/box.gleam` cannot become `mod box;`: `box` is a Rust keyword.
+        // A nested module (`shapes/box`) is already `shapes_box`.
+        _ if crate::rust_ident(module) != module => format!("crate_{module}"),
         _ => module.replace("/", "_"),
     }
 }
@@ -3074,6 +3077,14 @@ mod tests {
         std::fs::write(&path, src).expect("write source");
         let module = glust_parser::parse_and_infer(&path).expect("inference succeeded");
         super::generate_typed_module(&module).expect("typed codegen succeeded")
+    }
+
+    #[test]
+    fn top_level_modules_named_after_rust_keywords_are_renamed() {
+        assert_eq!(super::rust_module_name("box"), "crate_box");
+        assert_eq!(super::rust_module_name("match"), "crate_match");
+        assert_eq!(super::rust_module_name("shapes/box"), "shapes_box");
+        assert_eq!(super::rust_module_name("boxes"), "boxes");
     }
 
     #[test]
