@@ -455,21 +455,27 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
             generics[id].clone()
         })
         .collect::<Vec<_>>();
-    let generic_decl = if generic_names.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<{}>",
-            generic_names
-                .iter()
-                // Gleam allows `==` on every type, so a type parameter must
-                // be comparable too. Records and custom types already derive
-                // PartialEq, so this costs callers nothing.
-                .map(|g| format!("{g}: Clone + std::fmt::Debug + PartialEq"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+    // Gleam allows `==` on every type, so a type parameter must be
+    // comparable too. Records and custom types already derive PartialEq, so
+    // this costs callers nothing. With `with_static`, the parameters are also
+    // `'static`, which every Gleam value is (values are owned, never borrowed
+    // references), so that costs callers nothing either.
+    let declare = |with_static: bool| {
+        if generic_names.is_empty() {
+            String::new()
+        } else {
+            let lifetime = if with_static { " + 'static" } else { "" };
+            format!(
+                "<{}>",
+                generic_names
+                    .iter()
+                    .map(|g| format!("{g}: Clone + std::fmt::Debug + PartialEq{lifetime}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     };
+    let generic_decl = declare(false);
 
     let args = function
         .arguments
@@ -535,17 +541,32 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
         return Ok(());
     }
 
+    // The body comes first: it decides whether the parameters must be
+    // `'static` (a `case` of function type, see `fn_case`).
+    let outer_dyn_fn = ctx.uses_dyn_fn.replace(false);
+    let mut body = Emitter::new();
+    ctx.block_start.set(None);
+    let emitted = emit_statements(&mut body, &function.body, &mut generics, ctx);
+    let with_static = ctx.uses_dyn_fn.replace(outer_dyn_fn);
+    let generic_decl = declare(with_static);
+    emitted?;
     out.push_line(format!(
         "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
         args.iter()
-            .map(|(n, t)| format!("{n}: {t}"))
+            .map(|(n, t)| match t.strip_prefix("impl Clone + Fn") {
+                // A function argument may end up in an `Rc<dyn Fn>` too.
+                Some(rest) if with_static => format!("{n}: impl Clone + 'static + Fn{rest}"),
+                _ => format!("{n}: {t}"),
+            })
             .collect::<Vec<_>>()
             .join(", ")
     ));
     {
         let _indent = out.indent();
-        ctx.block_start.set(None);
-        emit_statements(out, &function.body, &mut generics, ctx)?;
+        let body = body.finish();
+        if !body.is_empty() {
+            out.push_line(body);
+        }
     }
     out.push_line("}");
     Ok(())
@@ -1030,13 +1051,18 @@ fn expr_to_rust(
             ..
         } => binop_to_rust(operator, left, right, generics, ctx),
         TypedExpr::Case {
-            subjects, clauses, ..
+            subjects, clauses, type_, ..
         } => {
             let clauses = expand_alternatives(clauses);
-            if subjects.len() == 1 {
-                case_to_rust(&subjects[0], &clauses, generics, ctx)
+            let code = if subjects.len() == 1 {
+                case_to_rust(&subjects[0], &clauses, generics, ctx)?
             } else {
-                case_multi_to_rust(subjects, &clauses, generics, ctx)
+                case_multi_to_rust(subjects, &clauses, generics, ctx)?
+            };
+            if is_fn_type(type_) {
+                fn_case(&code, type_, generics, ctx)
+            } else {
+                Ok(code)
             }
         }
         TypedExpr::RecordAccess { label, record, .. } => {
@@ -1938,7 +1964,7 @@ fn case_to_rust(
             let arm = (|| {
                 let pattern = renderer.render_top(&clause.pattern[0], borrow_subject)?;
                 let guard = case_guard(&clause.guard, &renderer, ctx)?;
-                let then = renderer.wrap(branch_result(&clause.then, subject.location().start, generics, ctx)?);
+                let then = renderer.wrap(arm_result(&clause.then, subject.location().start, generics, ctx)?);
                 Ok::<_, anyhow::Error>((pattern, guard, then))
             })();
             leave_clause(ctx, saved);
@@ -1978,6 +2004,63 @@ fn branch_result(
         }
     }
     expr_to_rust(then, generics, ctx)
+}
+
+/// The value of one arm of a `case`. In a `case` of function type each arm
+/// is a different Rust closure type (or an `impl Fn` from a call), which
+/// `match` cannot join, so each arm is put in an `Rc<dyn Fn>` and `fn_case`
+/// turns the result back into one closure.
+fn arm_result(
+    then: &TypedExpr,
+    case_start: u32,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let code = branch_result(then, case_start, generics, ctx)?;
+    if is_fn_type(&then.type_()) {
+        Ok(format!("std::rc::Rc::new({code})"))
+    } else {
+        Ok(code)
+    }
+}
+
+/// A `case` of function type, whose arms are `Rc<dyn Fn>` (see
+/// `arm_result`): a closure that calls the chosen arm. The closure owns the
+/// `Rc`, so it is `Clone` like every Glust closure.
+fn fn_case(code: &str, type_: &Type, generics: &mut HashMap<u64, String>, ctx: &Context) -> Result<String> {
+    let Some((arguments, return_)) = fn_parts(type_) else {
+        return Ok(code.to_string());
+    };
+    let args = arguments
+        .iter()
+        .map(|a| rust_type(a, generics, false, &ctx.current_module, ctx))
+        .collect::<Result<Vec<_>>>()?;
+    let ret = rust_type(&return_, generics, false, &ctx.current_module, ctx)?;
+    ctx.uses_dyn_fn.set(true);
+    let names = (0..args.len()).map(|i| format!("__a{i}")).collect::<Vec<_>>();
+    let params = names
+        .iter()
+        .zip(&args)
+        .map(|(n, t)| format!("{n}: {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "{{\nlet __arm: std::rc::Rc<dyn Fn({}) -> {ret}> = {code};\nmove |{params}| (*__arm)({})\n}}",
+        args.join(", "),
+        names.join(", ")
+    ))
+}
+
+/// The argument and return types of a function type, through type links.
+fn fn_parts(ty: &Type) -> Option<(Vec<Arc<Type>>, Arc<Type>)> {
+    match ty {
+        Type::Fn { arguments, return_, .. } => Some((arguments.clone(), return_.clone())),
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => fn_parts(type_),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The last expression of a nested block, which is the block's value. A
@@ -2040,8 +2123,8 @@ fn try_bool_case(
     };
 
     let start = subject.location().start;
-    let then = branch_result(&clauses[0].then, start, generics, ctx)?;
-    let otherwise = branch_result(&clauses[1].then, start, generics, ctx)?;
+    let then = arm_result(&clauses[0].then, start, generics, ctx)?;
+    let otherwise = arm_result(&clauses[1].then, start, generics, ctx)?;
 
     let mut out = Emitter::new();
     out.push_line(format!("if {condition} {{"));
@@ -2109,7 +2192,7 @@ fn case_multi_to_rust(
                     format!("({})", items.join(", "))
                 };
                 let guard = case_guard(&clause.guard, &renderer, ctx)?;
-                let then = renderer.wrap(branch_result(&clause.then, subjects[0].location().start, generics, ctx)?);
+                let then = renderer.wrap(arm_result(&clause.then, subjects[0].location().start, generics, ctx)?);
                 Ok::<_, anyhow::Error>((pattern, guard, then))
             })();
             leave_clause(ctx, saved);
@@ -3670,6 +3753,21 @@ mod tests {
         assert!(code.contains("let l = *l;"), "{code}");
         assert!(code.contains("(*c.next)"), "{code}");
         assert!(code.contains("fn __unbox<T>(boxed: &Box<T>) -> &T"), "{code}");
+    }
+
+    #[test]
+    fn a_case_of_function_type_joins_its_arms() {
+        let code = compile(
+            "pub fn adder(n: Int) -> fn(Int) -> Int {\n  case n > 0 {\n    True -> fn(x) { x + n }\n    False -> fn(x) { x }\n  }\n}\n\npub fn keep(flag: Bool, v: a) -> fn(a) -> a {\n  case flag {\n    True -> fn(_) { v }\n    False -> fn(x) { x }\n  }\n}\n\npub fn same(n: Int) -> Int {\n  case n {\n    0 -> 1\n    _ -> n\n  }\n}\n",
+        );
+        // Each arm is put in an `Rc<dyn Fn>`, and one closure calls it.
+        assert!(code.contains("let __arm: std::rc::Rc<dyn Fn(i64) -> i64> = if n > 0i64"), "{code}");
+        assert!(code.contains("std::rc::Rc::new({"), "{code}");
+        assert!(code.contains("move |__a0: i64| (*__arm)(__a0)"), "{code}");
+        // Type parameters of such a function are `'static`; others are not.
+        assert!(code.contains("fn keep<T: Clone + std::fmt::Debug + PartialEq + 'static>"), "{code}");
+        assert!(!code.contains("fn same<"), "{code}");
+        assert_eq!(code.matches("__arm").count(), 4, "{code}");
     }
 
     #[test]

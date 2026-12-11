@@ -61,6 +61,10 @@ pub(crate) struct Context {
     pub(crate) boxed_bindings: std::cell::RefCell<HashSet<String>>,
     /// Whether the module's code calls `__unbox`, which is then emitted.
     pub(crate) uses_unbox: std::cell::Cell<bool>,
+    /// Whether the function being generated holds a `case` of function
+    /// type, whose arms are `Rc<dyn Fn>`; its type parameters are then
+    /// `'static` (see `typed::fn_case`).
+    pub(crate) uses_dyn_fn: std::cell::Cell<bool>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -91,6 +95,7 @@ impl Context {
             external_routing: HashMap::new(),
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
+            uses_dyn_fn: std::cell::Cell::new(false),
         };
 
         for targeted in &module.definitions {
@@ -130,6 +135,7 @@ impl Context {
             external_routing: HashMap::new(),
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
+            uses_dyn_fn: std::cell::Cell::new(false),
         };
 
         for import in imports {
