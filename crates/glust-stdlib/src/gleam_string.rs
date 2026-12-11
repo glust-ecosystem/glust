@@ -92,3 +92,145 @@ pub fn compare(a: String, b: String) -> crate::gleam_order::Order {
         std::cmp::Ordering::Greater => crate::gleam_order::Order::Gt,
     }
 }
+
+// Gleam functions added in patch 0023. Gleam counts graphemes; these count
+// Unicode scalar values (`char`), which is the same for text without
+// combining marks or emoji sequences.
+
+fn chars(string: &str) -> Vec<char> {
+    string.chars().collect()
+}
+
+pub fn repeat(string: String, times: i64) -> String {
+    if times <= 0 {
+        String::new()
+    } else {
+        string.repeat(times as usize)
+    }
+}
+
+fn padding(string: &str, desired_length: i64, pad_string: &str) -> String {
+    let missing = desired_length - string.chars().count() as i64;
+    if missing <= 0 || pad_string.is_empty() {
+        return String::new();
+    }
+    pad_string.chars().cycle().take(missing as usize).collect()
+}
+
+pub fn pad_start(string: String, desired_length: i64, pad_string: String) -> String {
+    let pad = padding(&string, desired_length, &pad_string);
+    pad + &string
+}
+
+pub fn pad_end(string: String, desired_length: i64, pad_string: String) -> String {
+    let pad = padding(&string, desired_length, &pad_string);
+    string + &pad
+}
+
+pub fn drop_start(string: String, num_graphemes: i64) -> String {
+    if num_graphemes <= 0 {
+        return string;
+    }
+    string.chars().skip(num_graphemes as usize).collect()
+}
+
+pub fn drop_end(string: String, num_graphemes: i64) -> String {
+    if num_graphemes <= 0 {
+        return string;
+    }
+    let all = chars(&string);
+    let keep = all.len().saturating_sub(num_graphemes as usize);
+    all[..keep].iter().collect()
+}
+
+/// As in Gleam: a negative index counts from the end; out of range gives "".
+pub fn slice(string: String, idx: i64, len: i64) -> String {
+    if len <= 0 {
+        return String::new();
+    }
+    let all = chars(&string);
+    let count = all.len() as i64;
+    let start = if idx < 0 { count + idx } else { idx };
+    if start < 0 || start >= count {
+        return String::new();
+    }
+    let end = (start + len).min(count);
+    all[start as usize..end as usize].iter().collect()
+}
+
+pub fn split_once(string: String, substring: String) -> Result<(String, String), ()> {
+    match string.split_once(substring.as_str()) {
+        Some((before, after)) if !substring.is_empty() => Ok((before.to_string(), after.to_string())),
+        _ => Err(()),
+    }
+}
+
+pub fn first(string: String) -> Result<String, ()> {
+    string.chars().next().map(|c| c.to_string()).ok_or(())
+}
+
+pub fn last(string: String) -> Result<String, ()> {
+    string.chars().last().map(|c| c.to_string()).ok_or(())
+}
+
+pub fn capitalise(string: String) -> String {
+    let mut all = string.chars();
+    match all.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + &all.as_str().to_lowercase(),
+        None => String::new(),
+    }
+}
+
+pub fn append(first: String, second: String) -> String {
+    first + &second
+}
+
+pub fn to_graphemes(string: String) -> Vec<String> {
+    string.chars().map(|c| c.to_string()).collect()
+}
+
+/// As in Gleam: drop everything before the first `substring`; the string is
+/// unchanged when `substring` is not found.
+pub fn crop(string: String, substring: String) -> String {
+    match string.find(substring.as_str()) {
+        Some(i) => string[i..].to_string(),
+        None => string,
+    }
+}
+
+#[cfg(test)]
+mod added_tests {
+    use super::*;
+
+    #[test]
+    fn padding_and_repeat() {
+        assert_eq!(repeat("ab".into(), 3), "ababab");
+        assert_eq!(repeat("ab".into(), 0), "");
+        assert_eq!(pad_start("7".into(), 3, "0".into()), "007");
+        assert_eq!(pad_end("ab".into(), 5, "xy".into()), "abxyx");
+        assert_eq!(pad_start("long".into(), 2, "0".into()), "long");
+    }
+
+    #[test]
+    fn dropping_and_slicing() {
+        assert_eq!(drop_start("SRC-12".into(), 4), "12");
+        assert_eq!(drop_end("word*".into(), 1), "word");
+        assert_eq!(drop_end("ab".into(), 5), "");
+        assert_eq!(slice("gleam".into(), 1, 2), "le");
+        assert_eq!(slice("gleam".into(), -3, 2), "ea");
+        assert_eq!(slice("gleam".into(), 9, 2), "");
+        assert_eq!(slice("ñandú".into(), 3, 2), "dú");
+    }
+
+    #[test]
+    fn splitting_and_ends() {
+        assert_eq!(split_once("a:b:c".into(), ":".into()), Ok(("a".into(), "b:c".into())));
+        assert_eq!(split_once("abc".into(), ":".into()), Err(()));
+        assert_eq!(first("ñu".into()), Ok("ñ".into()));
+        assert_eq!(last("".into()), Err(()));
+        assert_eq!(capitalise("vERA".into()), "Vera");
+        assert_eq!(crop("The harbour light".into(), "harbour".into()), "harbour light");
+        assert_eq!(crop("abc".into(), "z".into()), "abc");
+        assert_eq!(to_graphemes("añ".into()), vec!["a".to_string(), "ñ".to_string()]);
+    }
+}
