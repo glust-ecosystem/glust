@@ -602,9 +602,9 @@ fn emit_assert(
 
     // Refutable patterns: `match` on the value, panicking on failure.
     out.push_line(if borrow_subject {
-        format!("match {value}.as_slice() {{")
+        format!("match {}.as_slice() {{", match_subject(&value))
     } else {
-        format!("match {value} {{")
+        format!("match {} {{", match_subject(&value))
     });
     {
         let _indent = out.indent();
@@ -1164,6 +1164,46 @@ fn echo_to_rust(value: Option<String>, message: Option<&TypedExpr>) -> Result<St
     }
 }
 
+/// A `match` subject. Rust reads `{` after a path in that place as the
+/// start of the arms, so a struct literal there needs parentheses:
+/// `match (Point { x: 1i64 }) {`.
+fn match_subject(code: &str) -> String {
+    // A block or a nested `match` as the subject is fine as it is.
+    let trimmed = code.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with("match ") {
+        return code.to_string();
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last = ' ';
+    for c in code.chars() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            // `{` right after a path, outside any brackets: a struct literal.
+            '{' if depth == 0 && (last.is_alphanumeric() || last == '_') => {
+                return format!("({code})");
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            last = c;
+        }
+    }
+    code.to_string()
+}
+
 fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
     match expr {
         TypedExpr::Var {
@@ -1523,9 +1563,9 @@ fn case_to_rust(
     }
 
     out.push_line(if borrow_subject {
-        format!("match {subject_code}.as_slice() {{")
+        format!("match {}.as_slice() {{", match_subject(&subject_code))
     } else {
-        format!("match {subject_code} {{")
+        format!("match {} {{", match_subject(&subject_code))
     });
     {
         let _indent = out.indent();
@@ -1688,7 +1728,7 @@ fn case_multi_to_rust(
         format!("({})", subject_exprs.join(", "))
     };
 
-    out.push_line(format!("match {subject} {{"));
+    out.push_line(format!("match {} {{", match_subject(&subject)));
     {
         let _indent = out.indent();
         let mut guarded = false;
@@ -2932,6 +2972,14 @@ mod tests {
             "pub type Point {\n  Point(x: Int, y: Int, label: String)\n}\n\npub fn make() -> Point {\n  Point(7, label: \"a\", y: 8)\n}\n",
         );
         assert!(code.contains("Point { x: 7i64, y: 8i64, label: \"a\".to_string() }"), "{code}");
+    }
+
+    #[test]
+    fn record_literal_case_subject_is_parenthesised() {
+        let code = compile(
+            "pub type Point {\n  Point(x: Int, label: String)\n}\n\npub fn f() -> Int {\n  case Point(1, \"a\") {\n    Point(x, _) -> x\n  }\n}\n",
+        );
+        assert!(code.contains("match (Point { x: 1i64, label: \"a\".to_string() }) {"), "{code}");
     }
 
     #[test]
