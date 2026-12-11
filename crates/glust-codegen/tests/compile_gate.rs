@@ -184,8 +184,8 @@ fn typed_multi_module_package_compiles() {
 
     assert_eq!(
         sources.len(),
-        3,
-        "expected shapes, runner and plain modules"
+        4,
+        "expected shapes, runner, plain and unqualified modules"
     );
 
     let modules = infer_package(&sources, &root).unwrap_or_else(|e| panic!("infer_package: {e}"));

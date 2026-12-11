@@ -892,6 +892,22 @@ fn expr_code(
                     return Ok(code);
                 }
             }
+            // A function imported by name (`import shapes.{double}`, also
+            // `double as twice`): Rust only knows the module, so give the path.
+            if let gleam_core::type_::ValueConstructorVariant::ModuleFn {
+                module,
+                name: function,
+                ..
+            } = &constructor.variant
+            {
+                if module.as_str() != ctx.current_module {
+                    return Ok(format!(
+                        "crate::{}::{}",
+                        rust_module_name(module),
+                        crate::rust_ident(function)
+                    ));
+                }
+            }
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
                 let name = crate::rust_ident(name);
                 if type_is_copy(&constructor.type_) {
@@ -908,12 +924,21 @@ fn expr_code(
             } else if let Some(code) = local_constructor_value(name, constructor, ctx) {
                 Ok(code)
             } else if let gleam_core::type_::ValueConstructorVariant::ModuleConstant {
-                literal, ..
+                literal,
+                module,
+                name: constant,
+                ..
             } = &constructor.variant
             {
                 // See `generate_constant`: a string constant is a `&'static
-                // str` and a constant holding heap values is a function.
-                Ok(constant_use(var_to_rust(name, ctx), literal))
+                // str` and a constant holding heap values is a function. One
+                // imported by name (`import config.{limit}`) needs its path.
+                let path = if module.as_str() == ctx.current_module {
+                    var_to_rust(name, ctx)
+                } else {
+                    format!("crate::{}::{}", rust_module_name(module), crate::rust_ident(constant))
+                };
+                Ok(constant_use(path, literal))
             } else if ctx.captured_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
             {

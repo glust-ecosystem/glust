@@ -22,3 +22,7 @@ pub fn move_point(point: Point, dx: Int) -> Point {
 pub fn fav_color() -> Color {
   Red
 }
+
+pub const step = 2
+
+pub const labels = ["a", "b"]
