@@ -1168,15 +1168,19 @@ fn render_arg(
     owned_expr(&arg.value, generics, ctx)
 }
 
-/// The value of a `let`: a field read is cloned so the record stays whole
-/// (`let t = a.title`); anything else is moved as before.
+/// The value of a `let`: a variable or a field read is cloned so the value
+/// stays whole (`let #(a, b) = state`, `let t = a.title`); anything else is
+/// moved as before.
 fn bound_value(
     expr: &TypedExpr,
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
     match expr {
-        TypedExpr::RecordAccess { .. }
+        // A variable is cloned too: `let #(a, b) = state` must leave `state`
+        // whole when it is used again later.
+        TypedExpr::Var { .. }
+        | TypedExpr::RecordAccess { .. }
         | TypedExpr::PositionalAccess { .. }
         | TypedExpr::TupleIndex { .. } => owned_expr(expr, generics, ctx),
         _ => expr_to_rust(expr, generics, ctx),
@@ -3354,7 +3358,8 @@ mod tests {
         let code = compile(
             "pub fn get(pair: #(Int, Int)) -> Int {\n  let assert #(1, b) = pair\n  b\n}\n",
         );
-        assert!(code.contains("match pair {"), "{code}");
+        // The subject is cloned, so `pair` can still be used afterwards.
+        assert!(code.contains("match pair.clone() {"), "{code}");
         assert!(code.contains("(1i64, b) => {"), "{code}");
         assert!(
             code.contains("_ => panic!(\"assertion failed\"),"),
@@ -3368,8 +3373,18 @@ mod tests {
         let code = compile(
             "pub fn get(pair: #(Int, Int)) -> Int {\n  let assert #(a, b) = pair\n  b\n}\n",
         );
-        assert!(code.contains("let (a, b) = pair;"), "{code}");
+        assert!(code.contains("let (a, b) = pair.clone();"), "{code}");
         assert!(!code.contains("panic!"), "{code}");
+    }
+
+    #[test]
+    fn a_destructured_variable_stays_usable() {
+        // `let #(n, _) = state` used to move `state`, so returning it later
+        // failed with E0382 (borrow of partially moved value).
+        let code = compile(
+            "pub fn keep(state: #(Int, String)) -> #(Int, String) {\n  let #(n, _) = state\n  case n > 0 {\n    True -> state\n    False -> #(0, \"\")\n  }\n}\n",
+        );
+        assert!(code.contains("let (n, _) = state.clone();"), "{code}");
     }
 
     #[test]
