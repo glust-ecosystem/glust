@@ -717,11 +717,13 @@ fn expr_to_rust(
                 let _indent = out.indent();
                 let first = expr_to_rust(&first_value.value, generics, ctx)?;
                 out.push_line(format!("let {} = {first};", first_value.name));
+                let mut previous = first_value.name.to_string();
                 for (assignment, _) in assignments {
-                    let value = expr_to_rust(&assignment.value, generics, ctx)?;
+                    let value = pipe_step_to_rust(&assignment.value, &previous, generics, ctx)?;
                     out.push_line(format!("let {} = {value};", assignment.name));
+                    previous = assignment.name.to_string();
                 }
-                let tail = expr_to_rust(finally, generics, ctx)?;
+                let tail = pipe_step_to_rust(finally, &previous, generics, ctx)?;
                 out.push_line(tail);
             }
             out.push_line("}");
@@ -926,25 +928,11 @@ fn expr_to_rust(
             message,
             ..
         } => {
-            let text = match message {
-                Some(boxed) => {
-                    if let TypedExpr::String { value, .. } = boxed.as_ref() {
-                        format!(" {}", value)
-                    } else {
-                        bail!("dynamic `echo` messages are not supported yet")
-                    }
-                }
-                None => String::new(),
+            let value = match expression {
+                Some(expr) => Some(expr_to_rust(expr, generics, ctx)?),
+                None => None,
             };
-            match expression {
-                Some(expr) => {
-                    let value = expr_to_rust(expr, generics, ctx)?;
-                    Ok(format!(
-                        "{{\nlet __echo = {value};\neprintln!(\"__echo = {{__echo:?}}{text}\");\n__echo\n}}"
-                    ))
-                }
-                None => Ok(format!("{{\neprintln!(\"{text}\");\n}}")),
-            }
+            echo_to_rust(value, message.as_deref())
         }
         TypedExpr::RecordUpdate {
             updated_record,
@@ -1141,6 +1129,39 @@ fn is_field_access(expr: &TypedExpr) -> bool {
             | TypedExpr::PositionalAccess { .. }
             | TypedExpr::TupleIndex { .. }
     )
+}
+
+/// One step of a pipeline. `a |> echo` is an `echo` with no expression: it
+/// prints the previous step's value and passes it on.
+fn pipe_step_to_rust(
+    step: &TypedExpr,
+    previous: &str,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    match step {
+        TypedExpr::Echo {
+            expression: None,
+            message,
+            ..
+        } => echo_to_rust(Some(previous.to_string()), message.as_deref()),
+        _ => expr_to_rust(step, generics, ctx),
+    }
+}
+
+/// `echo value` prints the value to standard error and returns it.
+fn echo_to_rust(value: Option<String>, message: Option<&TypedExpr>) -> Result<String> {
+    let text = match message {
+        Some(TypedExpr::String { value, .. }) => format!(" {value}"),
+        Some(_) => bail!("dynamic `echo` messages are not supported yet"),
+        None => String::new(),
+    };
+    match value {
+        Some(value) => Ok(format!(
+            "{{\nlet __echo = {value};\neprintln!(\"__echo = {{__echo:?}}{text}\");\n__echo\n}}"
+        )),
+        None => Ok(format!("{{\neprintln!(\"{text}\");\n}}")),
+    }
 }
 
 fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
@@ -2903,6 +2924,13 @@ mod tests {
         );
         assert!(code.contains("Pet::Cat { name, .. } => name.clone(), Pet::Dog { name, .. } => name.clone()"), "{code}");
         assert!(code.contains("Pet::Cat { lives, .. } => lives.clone(), _ => unreachable!"), "{code}");
+    }
+
+    #[test]
+    fn echo_in_a_pipeline_passes_the_value_on() {
+        let code = compile("pub fn f(x: Int) -> Int {\n  x\n  |> echo\n  |> fn(n) { n + 1 }\n}\n");
+        assert!(code.contains("let __echo = _pipe;"), "{code}");
+        assert!(!code.contains("eprintln!(\"\");"), "{code}");
     }
 
     #[test]
