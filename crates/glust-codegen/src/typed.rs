@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use gleam_core::ast::{
     Assignment, AssignmentKind, BinOp, CallArg, ClauseGuard, Constant, MultiPattern, Pattern,
     Statement, TypedExpr, TypedFunction, TypedModule, TypedStatement,
@@ -132,22 +132,56 @@ fn generate_typed_module_inner(
         out.newline();
     }
 
+    // An error names the definition it came from and where that starts, so
+    // the CLI can point at the Gleam source line (see `SourceItem`).
+    let at = |kind: &'static str, name: &str, location: src_span::SrcSpan| SourceItem {
+        module: module.name.to_string(),
+        kind,
+        name: name.to_string(),
+        offset: location.start,
+    };
+
     for ty in &module.definitions.custom_types {
-        generate_custom_type(&mut out, ty, &ctx.current_module, &ctx)?;
+        generate_custom_type(&mut out, ty, &ctx.current_module, &ctx)
+            .context(at("type", &ty.name, ty.location))?;
         out.newline();
     }
 
     for constant in &module.definitions.constants {
-        generate_constant(&mut out, constant, &ctx)?;
+        generate_constant(&mut out, constant, &ctx)
+            .context(at("constant", &constant.name, constant.location))?;
         out.newline();
     }
 
     for function in &module.definitions.functions {
-        generate_function(&mut out, function, &ctx)?;
+        let name = function.name.as_ref().map_or("", |(_, name)| name.as_str());
+        generate_function(&mut out, function, &ctx)
+            .context(at("function", name, function.location))?;
         out.newline();
     }
 
     Ok(out.finish())
+}
+
+/// The Gleam definition a code generation error came from: attached to the
+/// error as context, so a caller with the source text can turn `offset` (a
+/// byte offset into the module's source) into a line and column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceItem {
+    /// The Gleam module name, such as `shapes/box`.
+    pub module: String,
+    /// `type`, `constant` or `function`.
+    pub kind: &'static str,
+    /// The definition's name.
+    pub name: String,
+    /// Byte offset of the definition's start in the module's source.
+    pub offset: u32,
+}
+
+impl std::fmt::Display for SourceItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "in {} `{}` of module `{}`", self.kind, self.name, self.module)
+    }
 }
 
 fn generate_custom_type(

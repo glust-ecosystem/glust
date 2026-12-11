@@ -179,3 +179,26 @@ fn a_syntax_error_is_shown_once_without_a_backtrace() {
     assert!(!stderr.contains("Stack backtrace"), "{stderr}");
     assert!(!stderr.contains("untyped fallback"), "{stderr}");
 }
+
+#[test]
+fn a_code_generation_refusal_names_the_file_and_line() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/sized.gleam"),
+        "pub fn one() -> Int {\n  1\n}\n\npub fn wide(n: Int) -> BitArray {\n  <<n:size(16)>>\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("sized.gleam:5:1: in function `wide` of module `sized`: bit array segments"),
+        "{stderr}"
+    );
+}

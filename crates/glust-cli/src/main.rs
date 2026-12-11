@@ -548,7 +548,8 @@ fn transpile_package(
                 &modules,
                 &extra,
                 external_routing,
-            )?;
+            )
+            .map_err(|err| at_source_line(err, sources))?;
             Ok((rust, Some(modules)))
         }
         Err(infer_error) => {
@@ -824,6 +825,42 @@ fn find_gleam_files(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
 ///
 /// Gleam imports use the path relative to `src/` (`my/mod`); dropping the
 /// `src` prefix keeps `mod` names aligned with `import my/mod` resolution.
+/// Point a code generation error at its Gleam source: the generator names
+/// the definition and its byte offset (`SourceItem`); this finds the file and
+/// turns the offset into `path:line:column`, as Gleam's own errors show.
+fn at_source_line(err: anyhow::Error, sources: &[(Utf8PathBuf, Utf8PathBuf)]) -> anyhow::Error {
+    let Some(item) = err.downcast_ref::<glust_codegen::SourceItem>().cloned() else {
+        return err;
+    };
+    let file = sources
+        .iter()
+        .find(|(path, root)| gleam_module_path(path, root) == item.module)
+        .map(|(path, _)| path);
+    let Some(path) = file else { return err };
+    let Ok(code) = std::fs::read_to_string(path) else { return err };
+    let (line, column) = line_and_column(&code, item.offset as usize);
+    // One line, as Gleam writes it: place, definition, then the reason.
+    anyhow::anyhow!("{path}:{line}:{column}: {err:#}")
+}
+
+/// The 1-based line and column of a byte offset into `code`.
+fn line_and_column(code: &str, offset: usize) -> (usize, usize) {
+    let before = &code[..offset.min(code.len())];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, column)
+}
+
+/// The Gleam module path (`shapes/box`) of a source file.
+fn gleam_module_path(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
+    let relative = path.strip_prefix(root).map(|p| p.as_str()).unwrap_or(path.as_str());
+    let relative = relative
+        .strip_prefix("src/")
+        .or_else(|| relative.strip_prefix("test/"))
+        .unwrap_or(relative);
+    relative.strip_suffix(".gleam").unwrap_or(relative).to_string()
+}
+
 fn module_name(path: &Utf8PathBuf, root: &Utf8PathBuf) -> String {
     let relative = path
         .strip_prefix(root)
