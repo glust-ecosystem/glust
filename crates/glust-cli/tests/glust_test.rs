@@ -202,3 +202,30 @@ fn a_code_generation_refusal_names_the_file_and_line() {
         "{stderr}"
     );
 }
+
+/// Like `gleam`, a package with a `src/` directory compiles `src/`, `test/`
+/// and `dev/` only. A nested example project under `examples/` that depends
+/// on a package this one does not have used to be compiled too, and failed
+/// with "cannot resolve imports".
+#[test]
+fn only_src_test_and_dev_belong_to_a_package() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    let example = project.join("examples/demo/src");
+    std::fs::create_dir_all(&example).unwrap();
+    std::fs::write(
+        example.join("demo.gleam"),
+        "import not_a_dependency/thing\n\npub fn main() { thing.run() }\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("test/calc_test.gleam"), "import calc\n\npub fn add_test() {\n  let assert 3 = calc.add(1, 2)\n}\n").unwrap();
+    let output = glust(&["test", "--path"], &project, &work);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("1 passed, 0 failed"), "{stdout}");
+}

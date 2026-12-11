@@ -137,7 +137,7 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
         bail!("project path is not a directory: {root}");
     }
 
-    let sources = find_gleam_files(&root)?;
+    let sources = package_files(&root)?;
     if sources.is_empty() {
         bail!("no `.gleam` files found under {root}");
     }
@@ -410,7 +410,7 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
         );
     }
 
-    let sources = find_gleam_files(&root)?;
+    let sources = package_files(&root)?;
     if sources.is_empty() {
         bail!("no `.gleam` files found under {root}");
     }
@@ -792,6 +792,25 @@ fn merged_config(root: &Utf8PathBuf, packages: &[Utf8PathBuf]) -> Result<GlustCo
         }
     }
     Ok(config)
+}
+
+/// The root package's own `.gleam` files. As with `gleam`, a package that
+/// has a `src/` directory owns only `src/`, `test/` and `dev/`, so a nested
+/// example project or a build directory beside them is not compiled with
+/// it. A folder without `src/` is taken whole, as before.
+fn package_files(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
+    if !root.join("src").is_dir() {
+        return find_gleam_files(root);
+    }
+    let mut sources = Vec::new();
+    for dir in ["src", "test", "dev"] {
+        let dir = root.join(dir);
+        if dir.is_dir() {
+            sources.extend(find_gleam_files(&dir)?);
+        }
+    }
+    sources.sort();
+    Ok(sources)
 }
 
 fn find_gleam_files(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
