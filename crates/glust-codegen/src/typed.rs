@@ -867,7 +867,14 @@ fn expr_to_rust(
             }
         }
         TypedExpr::RecordAccess { label, record, .. } => {
-            Ok(format!("{}.{label}", expr_to_rust(record, generics, ctx)?))
+            let code = expr_to_rust(record, generics, ctx)?;
+            match enum_variants(&record.type_(), ctx) {
+                // A field of a type with several variants (`pet.name` with
+                // `Dog(name:)` and `Cat(name:)`, or a field that only the
+                // matched variant has) is read by matching on the variant.
+                Some(variants) => Ok(variant_field_access(&code, label, &variants)),
+                None => Ok(format!("{code}.{label}")),
+            }
         }
         TypedExpr::PositionalAccess { index, record, .. } => {
             Ok(format!("{}.{index}", expr_to_rust(record, generics, ctx)?))
@@ -1227,6 +1234,79 @@ fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<Re
                 .collect(),
         })
     }
+}
+
+/// The variants of a custom type that Glust renders as a Rust enum with more
+/// than one variant, or `None` for structs and other types.
+fn enum_variants(type_: &Type, ctx: &Context) -> Option<Vec<RecordInfo>> {
+    match type_ {
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => enum_variants(type_, ctx),
+            _ => None,
+        },
+        Type::Named { module, name, .. } if module.as_str() == ctx.current_module => {
+            let mut variants: Vec<RecordInfo> = ctx
+                .constructors
+                .values()
+                .filter_map(|ref_| match ref_ {
+                    ConstructorRef::Variant {
+                        type_name,
+                        variant,
+                        fields,
+                    } if type_name.as_str() == name.as_str() => Some(RecordInfo {
+                        path: format!("{type_name}::{variant}"),
+                        fields: fields.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            variants.sort_by(|a, b| a.path.cmp(&b.path));
+            (variants.len() > 1).then_some(variants)
+        }
+        Type::Named { module, name, .. } => {
+            let interface = ctx.interfaces.get(module.as_str())?;
+            let constructors = interface.types_value_constructors.get(name.as_str())?;
+            if constructors.variants.len() < 2 {
+                return None;
+            }
+            let rust_module = rust_module_name(module);
+            Some(
+                constructors
+                    .variants
+                    .iter()
+                    .map(|variant| RecordInfo {
+                        path: format!("crate::{rust_module}::{name}::{}", variant.name),
+                        fields: variant
+                            .parameters
+                            .iter()
+                            .map(|p| p.label.as_ref().map(|l| l.to_string()))
+                            .collect(),
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// `match &(pet) { Pet::Cat { name, .. } => name.clone(), ... }`. Variants
+/// without the field can only appear when the typer has narrowed the
+/// variant, so they are unreachable.
+fn variant_field_access(code: &str, label: &str, variants: &[RecordInfo]) -> String {
+    let mut arms: Vec<String> = variants
+        .iter()
+        .filter(|v| v.fields.iter().any(|f| f.as_deref() == Some(label)))
+        .map(|v| format!("{} {{ {label}, .. }} => {label}.clone()", v.path))
+        .collect();
+    if arms.len() < variants.len() {
+        arms.push("_ => unreachable!(\"the typer narrowed the variant\")".to_string());
+    }
+    // In a block with a `let`, so that `.clone()` after it, or a statement
+    // position, still parses, and rustc sees no unneeded parentheses.
+    format!(
+        "{{ let __field = match &({code}) {{ {} }}; __field }}",
+        arms.join(", ")
+    )
 }
 
 fn local_record_info(constructor_name: &str, ctx: &Context) -> Option<RecordInfo> {
@@ -2814,6 +2894,15 @@ mod tests {
         );
         assert!(code.contains("#[allow(non_upper_case_globals)]\npub const limit"), "{code}");
         assert!(!code.contains("name: name"), "{code}");
+    }
+
+    #[test]
+    fn fields_of_enums_are_read_by_matching() {
+        let code = compile(
+            "pub type Pet {\n  Dog(name: String, bark: Bool)\n  Cat(name: String, lives: Int)\n}\n\npub fn name(p: Pet) -> String {\n  p.name\n}\n\npub fn lives(p: Pet) -> Int {\n  case p {\n    Cat(..) as c -> c.lives\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("Pet::Cat { name, .. } => name.clone(), Pet::Dog { name, .. } => name.clone()"), "{code}");
+        assert!(code.contains("Pet::Cat { lives, .. } => lives.clone(), _ => unreachable!"), "{code}");
     }
 
     #[test]
