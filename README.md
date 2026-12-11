@@ -126,6 +126,10 @@ Types map across the seam automatically: `BitArray` → `Vec<u8>`, `Int` →
 typed pipeline (parse → gleam-core inference → Rust codegen) and assembles a
 plain Cargo package:
 
+(Set `GLUST_BUILD_DIR` to put that package somewhere else, for example when
+the source tree is on a slow or network file system. It works like
+`CARGO_TARGET_DIR`.)
+
 ```
 apps/totp/.glust/                    a normal Cargo package
 ├── Cargo.toml                       [dependencies] written from glust.toml

@@ -129,7 +129,7 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
         packages.len()
     );
 
-    let build_dir = root.join(".glust");
+    let build_dir = build_dir_for(&root, std::env::var("GLUST_BUILD_DIR").ok());
     if build_dir.exists() {
         retry_io(CLEAN_ATTEMPTS, || fs::remove_dir_all(&build_dir))
             .with_context(|| format!("clean previous build output at {build_dir}"))?;
@@ -940,5 +940,33 @@ mod retry_tests {
         });
         assert!(result.is_err());
         assert_eq!(calls, 3);
+    }
+}
+
+/// Where the generated Cargo project goes: `$GLUST_BUILD_DIR` when it is
+/// set and not empty, else `<package>/.glust`. Keeping build output off the
+/// source tree helps when the tree sits on a slow or network file system,
+/// the same way `CARGO_TARGET_DIR` does for Cargo.
+fn build_dir_for(root: &camino::Utf8Path, from_env: Option<String>) -> Utf8PathBuf {
+    match from_env {
+        Some(dir) if !dir.trim().is_empty() => Utf8PathBuf::from(dir),
+        _ => root.join(".glust"),
+    }
+}
+
+#[cfg(test)]
+mod build_dir_tests {
+    use super::build_dir_for;
+    use camino::Utf8Path;
+
+    #[test]
+    fn build_dir_defaults_to_dot_glust() {
+        assert_eq!(build_dir_for(Utf8Path::new("/p/app"), None), "/p/app/.glust");
+        assert_eq!(build_dir_for(Utf8Path::new("/p/app"), Some(" ".into())), "/p/app/.glust");
+    }
+
+    #[test]
+    fn build_dir_follows_the_environment() {
+        assert_eq!(build_dir_for(Utf8Path::new("/p/app"), Some("/tmp/b".into())), "/tmp/b");
     }
 }
