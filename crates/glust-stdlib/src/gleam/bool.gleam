@@ -1,4 +1,19 @@
-pub fn guard(requirement: Bool, consequence: fn() -> a, alternative: fn() -> a) -> a {
+pub fn guard(
+  when requirement: Bool,
+  return consequence: a,
+  otherwise alternative: fn() -> a,
+) -> a {
+  case requirement {
+    True -> consequence
+    False -> alternative()
+  }
+}
+
+pub fn lazy_guard(
+  when requirement: Bool,
+  return consequence: fn() -> a,
+  otherwise alternative: fn() -> a,
+) -> a {
   case requirement {
     True -> consequence()
     False -> alternative()
