@@ -40,6 +40,13 @@ pub(crate) struct Context {
     /// owns them and may run many times (`Fn`), so a use that would move one
     /// out (`fn(_) { fixed }`) clones it instead.
     pub(crate) captured_bindings: std::cell::RefCell<HashSet<String>>,
+    /// While the statements of a nested block (`{ ... }` inside an
+    /// expression) are rendered: where the block starts. Its last expression
+    /// is the block's value, and code after the block may still use what that
+    /// expression reads, so a field read or a variable from before the block
+    /// is cloned there. `None` in function and closure bodies, whose last
+    /// expression is returned.
+    pub(crate) block_start: std::cell::Cell<Option<u32>>,
     /// Routing for `@external(erlang, MODULE, FN)` bindings whose `MODULE`
     /// names neither `std` nor a `ports_*` port. Maps the Gleam-side module
     /// string to the crate-local port module that implements it
@@ -73,6 +80,7 @@ impl Context {
             interfaces: HashMap::new(),
             borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
             captured_bindings: std::cell::RefCell::new(HashSet::new()),
+            block_start: std::cell::Cell::new(None),
             external_routing: HashMap::new(),
         };
 
@@ -109,6 +117,7 @@ impl Context {
             interfaces: interfaces.clone(),
             borrowed_bindings: std::cell::RefCell::new(HashSet::new()),
             captured_bindings: std::cell::RefCell::new(HashSet::new()),
+            block_start: std::cell::Cell::new(None),
             external_routing: HashMap::new(),
         };
 

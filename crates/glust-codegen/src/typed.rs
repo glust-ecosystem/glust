@@ -401,6 +401,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     ));
     {
         let _indent = out.indent();
+        ctx.block_start.set(None);
         emit_statements(out, &function.body, &mut generics, ctx)?;
     }
     out.push_line("}");
@@ -460,7 +461,10 @@ fn emit_statements(
     for (i, statement) in statements.iter().enumerate() {
         match statement {
             Statement::Expression(expr) => {
-                let code = expr_to_rust(expr, generics, ctx)?;
+                let code = match ctx.block_start.get() {
+                    Some(start) if i == last => block_result(expr, start, generics, ctx)?,
+                    _ => expr_to_rust(expr, generics, ctx)?,
+                };
                 let sep = if i == last { "" } else { ";" };
                 out.push_line(format!("{code}{sep}"));
             }
@@ -674,13 +678,20 @@ fn expr_to_rust(
                 Ok(var_to_rust(name, ctx))
             }
         }
-        TypedExpr::Block { statements, .. } => {
+        TypedExpr::Block {
+            statements,
+            location,
+            ..
+        } => {
             let mut out = Emitter::new();
             out.push_line("{");
-            {
+            let outer = ctx.block_start.replace(Some(location.start));
+            let result = {
                 let _indent = out.indent();
-                emit_statements(&mut out, statements, generics, ctx)?;
-            }
+                emit_statements(&mut out, statements, generics, ctx)
+            };
+            ctx.block_start.set(outer);
+            result?;
             out.push_line("}");
             Ok(out.finish_inline())
         }
@@ -769,10 +780,13 @@ fn expr_to_rust(
                 .filter(|(name, _)| ctx.captured_bindings.borrow_mut().insert(name.to_string()))
                 .map(|(name, _)| name.to_string())
                 .collect();
+            // A closure returns its last expression, like a function.
+            let outer = ctx.block_start.replace(None);
             let result = {
                 let _indent = out.indent();
                 emit_statements(&mut out, body, generics, ctx)
             };
+            ctx.block_start.set(outer);
             for name in &newly_captured {
                 ctx.captured_bindings.borrow_mut().remove(name.as_str());
             }
@@ -1403,6 +1417,23 @@ fn branch_result(
         }
     }
     expr_to_rust(then, generics, ctx)
+}
+
+/// The last expression of a nested block, which is the block's value. A
+/// field read (`{ x.0 }.facet`) is cloned so the record stays whole, and a
+/// variable from before the block is cloned as in `branch_result`.
+fn block_result(
+    expr: &TypedExpr,
+    block_start: u32,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    match expr {
+        TypedExpr::RecordAccess { .. }
+        | TypedExpr::PositionalAccess { .. }
+        | TypedExpr::TupleIndex { .. } => owned_expr(expr, generics, ctx),
+        _ => branch_result(expr, block_start, generics, ctx),
+    }
 }
 
 /// A clause's `if` guard joined with the checks its pattern needs (string
@@ -2747,6 +2778,15 @@ mod tests {
         assert!(code.contains("Err(_) => s.clone(),"), "{code}");
         // A variable bound by the branch's own pattern is still moved.
         assert!(code.contains("Ok(v) => v,"), "{code}");
+    }
+
+    #[test]
+    fn nested_block_results_leave_their_sources_whole() {
+        let code = compile(
+            "pub fn f(x: #(String, Int)) -> String {\n  let a = { x.0 }\n  a <> x.0\n}\n\npub fn g(s: String) -> String {\n  let t = {\n    let n = 1\n    s\n  }\n  t <> s\n}\n",
+        );
+        assert!(code.contains("x.0.clone()\n    };"), "{code}");
+        assert!(code.contains("s.clone()\n    };"), "{code}");
     }
 
     #[test]
