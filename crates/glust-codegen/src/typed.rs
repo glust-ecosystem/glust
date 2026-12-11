@@ -799,7 +799,9 @@ fn expr_to_rust(
             out.push_line("{");
             {
                 let _indent = out.indent();
-                let first = expr_to_rust(&first_value.value, generics, ctx)?;
+                // Like a `let`: `xs |> f` must leave `xs` (or `p.items`)
+                // whole for a later use.
+                let first = bound_value(&first_value.value, generics, ctx)?;
                 out.push_line(format!("let {} = {first};", first_value.name));
                 let mut previous = first_value.name.to_string();
                 for (assignment, _) in assignments {
@@ -3385,6 +3387,16 @@ mod tests {
             "pub fn keep(state: #(Int, String)) -> #(Int, String) {\n  let #(n, _) = state\n  case n > 0 {\n    True -> state\n    False -> #(0, \"\")\n  }\n}\n",
         );
         assert!(code.contains("let (n, _) = state.clone();"), "{code}");
+    }
+
+    #[test]
+    fn a_pipeline_leaves_its_first_variable_usable() {
+        // `xs |> list.length` used to move `xs`, so a second use failed with
+        // E0382 (use of moved value).
+        let code = compile(
+            "fn size(xs: List(Int)) -> Int {\n  case xs {\n    [] -> 0\n    _ -> 1\n  }\n}\npub fn twice(xs: List(Int)) -> Int {\n  let a = xs |> size\n  let b = xs |> size\n  a + b\n}\n",
+        );
+        assert!(code.contains("let _pipe = xs.clone();"), "{code}");
     }
 
     #[test]
