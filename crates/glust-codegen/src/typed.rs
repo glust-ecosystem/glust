@@ -849,10 +849,11 @@ fn expr_to_rust(
         TypedExpr::Case {
             subjects, clauses, ..
         } => {
+            let clauses = expand_alternatives(clauses);
             if subjects.len() == 1 {
-                case_to_rust(&subjects[0], clauses, generics, ctx)
+                case_to_rust(&subjects[0], &clauses, generics, ctx)
             } else {
-                case_multi_to_rust(subjects, clauses, generics, ctx)
+                case_multi_to_rust(subjects, &clauses, generics, ctx)
             }
         }
         TypedExpr::RecordAccess { label, record, .. } => {
@@ -1344,6 +1345,29 @@ fn collect_concatenation(
     } else if let Ok(code) = expr_to_rust(expr, generics, ctx) {
         operands.push(code);
     }
+}
+
+/// `[] | ["help"] -> body` becomes one clause per pattern, each with the
+/// same guard and body. Gleam requires every alternative to bind the same
+/// variables with the same types, so the copies are equivalent. (Rust's own
+/// `|` cannot be used: string and list patterns render as guards, which
+/// differ between alternatives.)
+fn expand_alternatives(
+    clauses: &[gleam_core::ast::Clause<TypedExpr, Arc<Type>>],
+) -> Vec<gleam_core::ast::Clause<TypedExpr, Arc<Type>>> {
+    let mut out = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let mut first = clause.clone();
+        first.alternative_patterns = Vec::new();
+        out.push(first);
+        for alternative in &clause.alternative_patterns {
+            let mut copy = clause.clone();
+            copy.pattern = alternative.clone();
+            copy.alternative_patterns = Vec::new();
+            out.push(copy);
+        }
+    }
+    out
 }
 
 fn case_to_rust(
@@ -2733,6 +2757,15 @@ mod tests {
             "pub type Inner {\n  Inner(name: String, age: Int)\n}\n\npub type Outer {\n  Outer(inner: Inner, tag: String)\n}\n\npub fn older(o: Outer) -> #(Inner, Outer) {\n  let i = Inner(..o.inner, age: 1)\n  #(i, o)\n}\n",
         );
         assert!(code.contains("= &o.inner;"), "{code}");
+    }
+
+    #[test]
+    fn alternative_patterns_each_get_a_branch() {
+        let code = compile(
+            "pub fn word(words: List(String)) -> Int {\n  case words {\n    [] | [\"help\"] -> 0\n    [\"a\", _] | [_, \"a\"] -> 1\n    _ -> 2\n  }\n}\n",
+        );
+        assert!(code.contains("== \"help\""), "{code}");
+        assert_eq!(code.matches("=> 1i64").count(), 2, "{code}");
     }
 
     #[test]
