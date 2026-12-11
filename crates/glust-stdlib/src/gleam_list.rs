@@ -441,3 +441,28 @@ mod fold_until_tests {
         assert_eq!(fold_until(Vec::<i64>::new(), 7, |a, _| ContinueOrStop::Continue(a)), 7);
     }
 }
+
+/// Gleam's `list.transpose`: column `i` holds the `i`-th element of each
+/// row that has one, so a shorter row is skipped once it runs out.
+pub fn transpose<T: Clone>(list_of_lists: Vec<Vec<T>>) -> Vec<Vec<T>> {
+    let width = list_of_lists.iter().map(Vec::len).max().unwrap_or(0);
+    (0..width)
+        .map(|i| list_of_lists.iter().filter_map(|row| row.get(i).cloned()).collect())
+        .collect()
+}
+
+#[cfg(test)]
+mod transpose_tests {
+    use super::*;
+
+    #[test]
+    fn transpose_turns_rows_into_columns() {
+        assert_eq!(transpose(vec![vec![1, 2], vec![3, 4]]), vec![vec![1, 3], vec![2, 4]]);
+        assert_eq!(
+            transpose(vec![vec![1, 2, 3], vec![101, 102]]),
+            vec![vec![1, 101], vec![2, 102], vec![3]]
+        );
+        assert_eq!(transpose(vec![vec![1], vec![], vec![2]]), vec![vec![1, 2]]);
+        assert_eq!(transpose(Vec::<Vec<i64>>::new()), Vec::<Vec<i64>>::new());
+    }
+}

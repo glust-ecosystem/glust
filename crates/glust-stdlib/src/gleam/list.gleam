@@ -227,3 +227,7 @@ pub fn fold_until(
 ) -> acc {
   todo
 }
+
+pub fn transpose(list_of_lists: List(List(a))) -> List(List(a)) {
+  todo
+}
