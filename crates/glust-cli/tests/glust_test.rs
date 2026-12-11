@@ -186,7 +186,7 @@ fn a_code_generation_refusal_names_the_file_and_line() {
     let project = work.path().join("testing");
     std::fs::write(
         project.join("src/sized.gleam"),
-        "pub fn one() -> Int {\n  1\n}\n\npub fn wide(n: Int) -> BitArray {\n  let m = n + 1\n  [m]\n  |> fn(_) { <<m:size(16)>> }\n}\n",
+        "pub fn one() -> Int {\n  1\n}\n\npub fn wide(n: Int) -> BitArray {\n  let m = n + 1\n  [m]\n  |> fn(_) { <<m:size(12)>> }\n}\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_glust"))
@@ -211,7 +211,7 @@ fn a_refused_pattern_names_its_own_line_and_column() {
     let project = work.path().join("testing");
     std::fs::write(
         project.join("src/sized.gleam"),
-        "pub fn first(b: BitArray) -> Int {\n  case b {\n    <<>> -> 0\n    <<n:size(16), _:bytes>> -> n\n    _ -> 1\n  }\n}\n",
+        "pub fn first(b: BitArray) -> Int {\n  case b {\n    <<>> -> 0\n    <<n:size(12), _:bits>> -> n\n    _ -> 1\n  }\n}\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_glust"))

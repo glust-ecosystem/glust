@@ -1413,7 +1413,10 @@ fn expr_code(
             let parts = segments
                 .iter()
                 .map(|seg| {
-                    let kind = bit_segment_kind(&seg.options)?;
+                    let kind = bit_segment_kind(&seg.options, |v: &TypedExpr| match v {
+                        TypedExpr::Int { int_value, .. } => i64::try_from(int_value).ok(),
+                        _ => None,
+                    })?;
                     Ok((expr_to_rust(&seg.value, generics, ctx)?, kind))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3244,7 +3247,42 @@ impl<'a> PatternRender<'a> {
                      utf8 string literals and a final `:bytes` or `:bits` rest)"
                 )
             };
-            match (bit_segment_kind(&segment.options)?, segment.value.as_ref()) {
+            let kind = bit_segment_kind(&segment.options, |v: &Pattern<Arc<Type>>| match v {
+                Pattern::Int { int_value, .. }
+                | Pattern::BitArraySize(gleam_core::ast::BitArraySize::Int { int_value, .. }) => {
+                    i64::try_from(int_value).ok()
+                }
+                _ => None,
+            })?;
+            match (kind, segment.value.as_ref()) {
+                (BitSegment::Int { bytes, little, signed }, Pattern::Int { int_value, .. }) => {
+                    let literal = int_segment_bytes(i128::try_from(int_value).ok(), bytes, little, signed)
+                        .ok_or_else(unsupported)?;
+                    items.extend(literal.iter().map(|b| format!("{b}u8")));
+                }
+                (BitSegment::Int { bytes, little, signed }, Pattern::Variable { name, .. }) => {
+                    let name = crate::rust_ident(name);
+                    let parts: Vec<String> =
+                        (0..bytes).map(|k| format!("__int_{name}_{k}")).collect();
+                    items.extend(parts.iter().cloned());
+                    let mut order = parts.clone();
+                    if little {
+                        order.reverse();
+                    }
+                    let unsigned = order
+                        .iter()
+                        .fold("0u64".to_string(), |acc, part| format!("(({acc}) << 8) | (*{part} as u64)"));
+                    let value = if signed && bytes < 8 {
+                        let shift = 64 - 8 * bytes;
+                        format!("((({unsigned}) << {shift}) as i64) >> {shift}")
+                    } else {
+                        format!("({unsigned}) as i64")
+                    };
+                    prelude.push_str(&format!("let {name} = {value}; "));
+                }
+                (BitSegment::Int { bytes, .. }, Pattern::Discard { .. }) => {
+                    items.extend(std::iter::repeat_n("_".to_string(), bytes));
+                }
                 (BitSegment::Byte, Pattern::Int { int_value, .. }) => {
                     let byte = u8::try_from(int_value).map_err(|_| unsupported())?;
                     items.push(format!("{byte}u8"));
@@ -3792,7 +3830,10 @@ fn constant_to_rust_as(
             let parts = segments
                 .iter()
                 .map(|seg| {
-                    let kind = bit_segment_kind(&seg.options)?;
+                    let kind = bit_segment_kind(&seg.options, |v| match v {
+                        Constant::Int { int_value, .. } => i64::try_from(int_value).ok(),
+                        _ => None,
+                    })?;
                     Ok((constant_to_rust(&seg.value, ctx)?, kind))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -4862,6 +4903,27 @@ mod tests {
     }
 
     #[test]
+    fn sized_int_segments_are_whole_bytes() {
+        let code = compile(
+            "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<300:16, n:16-little, s:signed, _:24, rest:bytes>> -> n + s\n    _ -> 0\n  }\n}\n\npub fn g(n: Int) -> BitArray {\n  <<n:32, n:16-little>>\n}\n",
+        );
+        assert!(
+            code.contains("[1u8, 44u8, __int_n_0, __int_n_1, __int_s_0, _, _, _, __bytes_rest @ ..]"),
+            "{code}"
+        );
+        assert!(
+            code.contains("let n = (((((0u64) << 8) | (*__int_n_1 as u64)) << 8) | (*__int_n_0 as u64)) as i64;"),
+            "{code}"
+        );
+        assert!(
+            code.contains("let s = (((((0u64) << 8) | (*__int_s_0 as u64)) << 56) as i64) >> 56;"),
+            "{code}"
+        );
+        assert!(code.contains("__bits.extend_from_slice(&(((n) as i64).to_be_bytes())[4..]);"), "{code}");
+        assert!(code.contains("__bits.extend_from_slice(&(((n) as i64).to_le_bytes())[..2]);"), "{code}");
+    }
+
+    #[test]
     fn list_tail_pattern_is_a_slice_binding() {
         let code = compile(
             "pub fn sum(xs: List(Int)) -> Int {\n  case xs {\n    [] -> 0\n    [x, ..rest] -> x + sum(rest)\n  }\n}\n",
@@ -4944,18 +5006,74 @@ enum BitSegment {
     Utf8,
     /// A `BitArray` with `bytes` or `bits`: its bytes.
     Bytes,
+    /// Any other `Int` whose constant size is a whole number of bytes, up to
+    /// 8: `x:16`, `x:size(32)-little`, `x:signed`. Big-endian unless
+    /// `little`.
+    Int { bytes: usize, little: bool, signed: bool },
 }
 
-fn bit_segment_kind<V>(options: &[gleam_core::ast::BitArrayOption<V>]) -> Result<BitSegment> {
+/// The kind of a bit array segment. `size_of` reads a constant `size`
+/// value; a size that is not a constant is not supported.
+fn bit_segment_kind<V>(
+    options: &[gleam_core::ast::BitArrayOption<V>],
+    size_of: impl Fn(&V) -> Option<i64>,
+) -> Result<BitSegment> {
     use gleam_core::ast::BitArrayOption;
     match options {
-        [] | [BitArrayOption::Int { .. }] => Ok(BitSegment::Byte),
-        [BitArrayOption::Utf8 { .. }] => Ok(BitSegment::Utf8),
-        [BitArrayOption::Bytes { .. }] | [BitArrayOption::Bits { .. }] => Ok(BitSegment::Bytes),
-        _ => bail!(
-            "bit array segments with size, float, utf16, utf32 or endianness options are not supported yet"
-        ),
+        [] | [BitArrayOption::Int { .. }] => return Ok(BitSegment::Byte),
+        [BitArrayOption::Utf8 { .. }] => return Ok(BitSegment::Utf8),
+        [BitArrayOption::Bytes { .. }] | [BitArrayOption::Bits { .. }] => {
+            return Ok(BitSegment::Bytes);
+        }
+        _ => {}
     }
+    let unsupported = || {
+        anyhow::anyhow!(
+            "bit array segments with a size that is not a constant whole number of bytes \
+             (up to 64 bits), or with float, utf16, utf32 or native options, are not \
+             supported yet"
+        )
+    };
+    let (mut size, mut unit, mut little, mut signed) = (8i64, 1i64, false, false);
+    for option in options {
+        match option {
+            BitArrayOption::Int { .. } | BitArrayOption::Big { .. } | BitArrayOption::Unsigned { .. } => {}
+            BitArrayOption::Little { .. } => little = true,
+            BitArrayOption::Signed { .. } => signed = true,
+            BitArrayOption::Size { value, .. } => size = size_of(value).ok_or_else(unsupported)?,
+            BitArrayOption::Unit { value, .. } => unit = i64::from(*value),
+            _ => return Err(unsupported()),
+        }
+    }
+    let bits = size * unit;
+    if bits <= 0 || bits > 64 || bits % 8 != 0 {
+        return Err(unsupported());
+    }
+    let bytes = (bits / 8) as usize;
+    if bytes == 1 && !signed {
+        return Ok(BitSegment::Byte);
+    }
+    Ok(BitSegment::Int { bytes, little, signed })
+}
+
+/// The bytes of an `Int` literal in a sized segment, or `None` when it
+/// does not fit the segment.
+fn int_segment_bytes(value: Option<i128>, bytes: usize, little: bool, signed: bool) -> Option<Vec<u8>> {
+    let value = value?;
+    let bits = 8 * bytes as u32;
+    let (low, high) = if signed {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    };
+    if value < low || value > high {
+        return None;
+    }
+    let mut out = value.to_be_bytes()[16 - bytes..].to_vec();
+    if little {
+        out.reverse();
+    }
+    Some(out)
 }
 
 fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
@@ -4974,6 +5092,14 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
                 out.push_str(&format!("__bits.extend_from_slice(({value}).as_bytes()); "))
             }
             BitSegment::Bytes => out.push_str(&format!("__bits.extend_from_slice(&({value})); ")),
+            // Truncated to the segment's size, as on Erlang.
+            BitSegment::Int { bytes, little: false, .. } => out.push_str(&format!(
+                "__bits.extend_from_slice(&((({value}) as i64).to_be_bytes())[{}..]); ",
+                8 - bytes
+            )),
+            BitSegment::Int { bytes, little: true, .. } => out.push_str(&format!(
+                "__bits.extend_from_slice(&((({value}) as i64).to_le_bytes())[..{bytes}]); "
+            )),
         }
     }
     out.push_str("__bits }");
