@@ -23,12 +23,14 @@ pub fn to_string(x: f64) -> String {
     format!("{x:?}")
 }
 
-pub fn floor(x: f64) -> i64 {
-    x.floor() as i64
+/// A `Float`, as in Gleam's stdlib, not an `Int`.
+pub fn floor(x: f64) -> f64 {
+    x.floor()
 }
 
-pub fn ceiling(x: f64) -> i64 {
-    x.ceil() as i64
+/// A `Float`, as in Gleam's stdlib, not an `Int`.
+pub fn ceiling(x: f64) -> f64 {
+    x.ceil()
 }
 
 pub fn round(x: f64) -> i64 {
@@ -51,5 +53,13 @@ mod tests {
         assert_eq!(super::to_string(-3.0), "-3.0");
         assert_eq!(super::to_string(2.5), "2.5");
         assert_eq!(super::to_string(0.1), "0.1");
+    }
+
+    #[test]
+    fn floor_and_ceiling_are_floats_as_in_gleam() {
+        assert_eq!(super::floor(2.5), 2.0);
+        assert_eq!(super::floor(-1.5), -2.0);
+        assert_eq!(super::ceiling(1.25), 2.0);
+        assert_eq!(super::to_string(super::ceiling(-0.5)), "-0.0");
     }
 }

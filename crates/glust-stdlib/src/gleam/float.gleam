@@ -18,11 +18,14 @@ pub fn to_string(x: Float) -> String {
   todo
 }
 
-pub fn floor(x: Float) -> Int {
+/// As in Gleam's stdlib: the result is a `Float` (`floor(2.5)` is `2.0`).
+/// Use `round` or `truncate` for an `Int`.
+pub fn floor(x: Float) -> Float {
   todo
 }
 
-pub fn ceiling(x: Float) -> Int {
+/// As in Gleam's stdlib: the result is a `Float` (`ceiling(2.5)` is `3.0`).
+pub fn ceiling(x: Float) -> Float {
   todo
 }
 

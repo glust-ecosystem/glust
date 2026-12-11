@@ -50,7 +50,13 @@ pub fn main() {
   let users = [User("ann", 30), User("bob", 41)]
   io.println(int.to_string(list.length(names(users))))
   io.println(describe(list.fold(list.map(users, fn(u) { u.age }), 0, fn(a, b) { a + b })))
-  io.println(int.to_string(float.ceiling(1.25)))
+  io.println(float.to_string(float.ceiling(1.25)))
+  // floor and ceiling return a Float, as in Gleam's stdlib (G0.39).
+  let x = 3.0
+  io.println(case float.floor(x) == x {
+    True -> "whole"
+    False -> "fraction"
+  })
   io.print("ok")
   io.println(greet("world"))
   io.println(shout("hello"))
