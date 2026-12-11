@@ -114,6 +114,8 @@ fn generate_typed_module_inner(
         match import.used_name() {
             Some(alias) if alias.as_str() != rust_name => {
                 out.push_line("#[allow(unused_imports)]");
+                // `import shapes/box` names the module `box`, a Rust keyword.
+                let alias = crate::rust_ident(&alias);
                 out.push_line(format!("use crate::{rust_name} as {alias};"));
             }
             Some(_) => {
@@ -753,6 +755,8 @@ fn expr_to_rust(
                 }
             } else if let Some(path) = imported_record_path(name, constructor, ctx) {
                 Ok(path)
+            } else if let Some(code) = local_constructor_value(name, constructor, ctx) {
+                Ok(code)
             } else if let gleam_core::type_::ValueConstructorVariant::ModuleConstant {
                 literal, ..
             } = &constructor.variant
@@ -974,10 +978,12 @@ fn expr_to_rust(
                     return Ok(code);
                 }
             }
-            // An imported record constructor used as a value, e.g. `p.Red`
-            // (a bare enum variant), resolves to its full Rust path.
-            if let Some(info) = record_info(label, type_, ctx) {
-                Ok(info.path)
+            let module_alias = crate::rust_ident(module_alias);
+            // An imported record constructor used as a value: `p.Red` (a bare
+            // variant) or `p.Point` passed to a function (`list.map(xs,
+            // p.Point)`), whose type is the constructor function.
+            if let Some(info) = record_info(label, constructed_type(type_), ctx) {
+                Ok(constructor_value(&info))
             } else if let gleam_core::type_::ModuleValueConstructor::Constant { literal, .. } =
                 constructor
             {
@@ -2457,7 +2463,7 @@ fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String
             literal,
             ..
         } => {
-            let path = format!("{module_alias}::{}", crate::rust_ident(label));
+            let path = format!("{}::{}", crate::rust_ident(module_alias), crate::rust_ident(label));
             // As in `constant_to_rust`: a string constant compares as `&str`.
             match constant_form(literal) {
                 ConstantForm::Str => Ok(path),
@@ -2500,7 +2506,9 @@ fn constant_to_rust_as(
             ..
         } => {
             let path = match module {
-                Some((alias, _)) => format!("{alias}::{}", crate::rust_ident(name)),
+                Some((alias, _)) => {
+                    format!("{}::{}", crate::rust_ident(alias), crate::rust_ident(name))
+                }
                 None => var_to_rust(name, ctx),
             };
             match constructor.as_deref().map(|c| &c.variant) {
@@ -3287,6 +3295,16 @@ mod tests {
     }
 
     #[test]
+    fn labelled_constructor_as_value_is_a_closure() {
+        let code = compile(
+            "pub type Local {\n  Local(name: String, size: Int)\n}\n\npub type Wrap {\n  Wrap(Int)\n}\n\npub fn f() -> #(fn(String, Int) -> Local, fn(Int) -> Wrap) {\n  #(Local, Wrap)\n}\n",
+        );
+        assert!(code.contains("|__c0, __c1| Local { name: __c0, size: __c1 }"), "{code}");
+        // Rust can call a tuple struct, so it stays a path.
+        assert!(code.contains(", Wrap)"), "{code}");
+    }
+
+    #[test]
     fn division_by_zero_follows_gleam() {
         let code = compile(
             "pub fn f(a: Int, b: Int, x: Float, y: Float) -> #(Int, Int, Float, Int) {\n  #(a / b, a % b, x /. y, a / 2)\n}\n",
@@ -3566,9 +3584,54 @@ fn imported_record_path(
     if module.as_str() == ctx.current_module || prelude_constructor(name).is_some() {
         return None;
     }
-    let result_type = match constructor.type_.as_ref() {
-        Type::Fn { return_, .. } => return_.clone(),
-        _ => constructor.type_.clone(),
+    record_info(name, constructed_type(&constructor.type_), ctx).map(|info| constructor_value(&info))
+}
+
+/// A local constructor with labelled fields used as a value, as in
+/// `list.map2(names, sizes, Local)`. Rust cannot call a struct with named
+/// fields, so it becomes a closure; other local constructors stay as they
+/// are (`var_to_rust`), since Rust can call tuple structs and variants.
+fn local_constructor_value(
+    name: &str,
+    constructor: &gleam_core::type_::ValueConstructor,
+    ctx: &Context,
+) -> Option<String> {
+    use gleam_core::type_::ValueConstructorVariant;
+    let ValueConstructorVariant::Record { module, .. } = &constructor.variant else {
+        return None;
     };
-    record_info(name, &result_type, ctx).map(|info| info.path)
+    if module.as_str() != ctx.current_module || !matches!(constructor.type_.as_ref(), Type::Fn { .. }) {
+        return None;
+    }
+    let info = local_record_info(name, ctx)?;
+    info.fields.iter().any(|field| field.is_some()).then(|| constructor_value(&info))
+}
+
+/// The type a constructor builds: the return type of a constructor that
+/// takes arguments, or the type itself for one that takes none.
+fn constructed_type(type_: &Type) -> &Type {
+    match type_ {
+        Type::Fn { return_, .. } => return_.as_ref(),
+        _ => type_,
+    }
+}
+
+/// A record constructor as a value. A bare variant, a tuple struct or an
+/// unlabelled variant is its path, which Rust can call; a constructor with
+/// labelled fields becomes a closure, `|__c0, __c1| Path { a: __c0, b: __c1 }`.
+fn constructor_value(info: &RecordInfo) -> String {
+    if info.fields.iter().all(|field| field.is_none()) {
+        return info.path.clone();
+    }
+    let params = (0..info.fields.len()).map(|i| format!("__c{i}")).collect::<Vec<_>>();
+    let fields = info
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| match field {
+            Some(label) => format!("{}: __c{i}", crate::rust_ident(label)),
+            None => format!("{i}: __c{i}"),
+        })
+        .collect::<Vec<_>>();
+    format!("|{}| {} {{ {} }}", params.join(", "), info.path, fields.join(", "))
 }
