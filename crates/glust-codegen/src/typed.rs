@@ -655,6 +655,7 @@ fn expr_to_rust(
             name, constructor, ..
         } => {
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
+                let name = crate::rust_ident(name);
                 if type_is_copy(&constructor.type_) {
                     Ok(format!("*({name})"))
                 } else if is_list_type(&constructor.type_) {
@@ -2064,6 +2065,7 @@ fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String
     match guard {
         ClauseGuard::Var { name, type_, .. } => {
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
+                let name = crate::rust_ident(name);
                 if type_is_copy(type_) {
                     Ok(format!("*({name})"))
                 } else if is_list_type(type_) {
@@ -2766,6 +2768,15 @@ mod tests {
         );
         assert!(code.contains("== \"help\""), "{code}");
         assert_eq!(code.matches("=> 1i64").count(), 2, "{code}");
+    }
+
+    #[test]
+    fn keyword_names_from_list_patterns_stay_raw() {
+        let code = compile(
+            "pub fn second(words: List(String)) -> String {\n  case words {\n    [_, ref] if ref != \"\" -> ref\n    _ -> \"\"\n  }\n}\n",
+        );
+        assert!(code.contains("r#ref.clone()"), "{code}");
+        assert!(!code.contains(" ref.clone()"), "{code}");
     }
 
     #[test]
