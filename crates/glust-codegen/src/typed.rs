@@ -319,7 +319,10 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
             "<{}>",
             generic_names
                 .iter()
-                .map(|g| format!("{g}: Clone + std::fmt::Debug"))
+                // Gleam allows `==` on every type, so a type parameter must
+                // be comparable too. Records and custom types already derive
+                // PartialEq, so this costs callers nothing.
+                .map(|g| format!("{g}: Clone + std::fmt::Debug + PartialEq"))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -2707,7 +2710,16 @@ mod tests {
         let code = compile("pub fn identity(x) {\n  x\n}\n");
         assert_eq!(
             code,
-            "pub fn identity<T: Clone + std::fmt::Debug>(x: T) -> T {\n    x\n}\n\n"
+            "pub fn identity<T: Clone + std::fmt::Debug + PartialEq>(x: T) -> T {\n    x\n}\n\n"
+        );
+    }
+
+    #[test]
+    fn type_parameters_can_be_compared() {
+        let code = compile("pub fn same(a, b) -> Bool {\n  a == b\n}\n");
+        assert!(
+            code.contains("pub fn same<T: Clone + std::fmt::Debug + PartialEq>(a: T, b: T) -> bool"),
+            "{code}"
         );
     }
 
