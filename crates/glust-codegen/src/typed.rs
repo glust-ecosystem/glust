@@ -109,11 +109,17 @@ fn generate_typed_module_inner(
             continue;
         }
         let rust_name = rust_module_name(module);
+        // A Gleam import used only for types or fully qualified paths renders
+        // as an unused Rust `use`; Gleam itself reports truly unused imports.
         match import.used_name() {
             Some(alias) if alias.as_str() != rust_name => {
+                out.push_line("#[allow(unused_imports)]");
                 out.push_line(format!("use crate::{rust_name} as {alias};"));
             }
-            Some(_) => out.push_line(format!("use crate::{rust_name};")),
+            Some(_) => {
+                out.push_line("#[allow(unused_imports)]");
+                out.push_line(format!("use crate::{rust_name};"));
+            }
             None => {}
         }
     }
@@ -267,6 +273,8 @@ fn generate_constant(
     // so a String constant becomes a `&'static str`.
     let code = constant_to_rust(&constant.value, ctx)?;
     if is_string_constant(&constant.value) {
+        // Gleam constants are lower case by the language's own rules.
+        out.push_line("#[allow(non_upper_case_globals)]");
         out.push_line(format!(
             "{publicity}const {}: &'static str = {code};",
             constant.name
@@ -280,6 +288,7 @@ fn generate_constant(
             &ctx.current_module,
             ctx,
         )?;
+        out.push_line("#[allow(non_upper_case_globals)]");
         out.push_line(format!(
             "{publicity}const {}: {ty} = {code};",
             constant.name
@@ -1107,6 +1116,16 @@ fn is_string_constant_ref(constructor: &gleam_core::type_::ValueConstructor) -> 
         if module.as_str() == "gleam" && name.as_str() == "String")
 }
 
+/// A struct field in a pattern: `name` when it binds a variable of the same
+/// name (Rust warns about `name: name`), `label: pattern` otherwise.
+fn field_pattern(label: &str, code: &str) -> String {
+    if code == label {
+        code.to_string()
+    } else {
+        format!("{label}: {code}")
+    }
+}
+
 /// Whether an expression reads a field out of a record or tuple.
 fn is_field_access(expr: &TypedExpr) -> bool {
     matches!(
@@ -1684,7 +1703,7 @@ impl<'a> PatternRender<'a> {
     fn guard_with(&self, extra: Option<String>) -> Option<String> {
         let innermost: Vec<String> = self.guards.iter().cloned().chain(extra).collect();
         let innermost = (!innermost.is_empty()).then(|| innermost.join(" && "));
-        self.lifts.iter().rev().fold(innermost, |inner, lift| {
+        let checked = self.lifts.iter().rev().fold(innermost, |inner, lift| {
             // Checks inside see the converted bindings (bit array bytes).
             let inner = inner.map(|inner| match lift.prelude.as_str() {
                 "" => inner,
@@ -1697,7 +1716,16 @@ impl<'a> PatternRender<'a> {
                 ),
                 None => format!("matches!({}, {})", lift.view, lift.pattern),
             })
-        })
+        });
+        // The check only tests the shape; the variables it binds are bound
+        // again by `wrap`, so here they are often unused. `allow` needs a
+        // statement, hence the block.
+        match checked {
+            Some(check) if !self.lifts.is_empty() => Some(format!(
+                "{{ #[allow(unused_variables)] let __matched = {check}; __matched }}"
+            )),
+            other => other,
+        }
     }
 
     /// Wrap an arm's body so that variables inside lifted list patterns are
@@ -1936,7 +1964,7 @@ impl<'a> PatternRender<'a> {
                         .filter(|arg| arg.label.is_some())
                         .map(|arg| {
                             let label = arg.label.as_ref().expect("filtered above");
-                            Ok(format!("{label}: {}", self.render(&arg.value)?))
+                            Ok(field_pattern(label, &self.render(&arg.value)?))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     if info.fields.iter().any(|field| field.is_some()) {
@@ -1952,7 +1980,7 @@ impl<'a> PatternRender<'a> {
                         .iter()
                         .zip(args)
                         .map(|(label, code)| match label {
-                            Some(label) => Ok(format!("{label}: {code}")),
+                            Some(label) => Ok(field_pattern(label, &code)),
                             None => bail!("unlabelled field in positional record pattern"),
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -2780,6 +2808,15 @@ mod tests {
     }
 
     #[test]
+    fn generated_code_avoids_style_warnings() {
+        let code = compile(
+            "pub const limit = 3\n\npub type Who {\n  Agent(name: String)\n}\n\npub fn name(w: Who) -> String {\n  let Agent(name: name) = w\n  name\n}\n",
+        );
+        assert!(code.contains("#[allow(non_upper_case_globals)]\npub const limit"), "{code}");
+        assert!(!code.contains("name: name"), "{code}");
+    }
+
+    #[test]
     fn generic_type_renders_type_parameter() {
         let code = compile(
             "pub type Boxed(a) {\n  Boxed(value: a)\n}\n\npub fn unbox(b: Boxed(Int)) -> Int {\n  b.value\n}\n",
@@ -2893,7 +2930,7 @@ mod tests {
         let code = compile(
             "pub fn first(r: Result(List(List(Int)), Nil)) -> Int {\n  case r {\n    Ok([[x], ..]) if x > 0 -> x\n    _ -> 0\n  }\n}\n",
         );
-        assert!(code.contains("Ok(__l0) if matches!(__l0.as_slice(), [__l1, ..] if matches!(__l1.as_slice(), [x] if *(x) > 0i64)) =>"), "{code}");
+        assert!(code.contains("Ok(__l0) if { #[allow(unused_variables)] let __matched = matches!(__l0.as_slice(), [__l1, ..] if matches!(__l1.as_slice(), [x] if *(x) > 0i64)); __matched } =>"), "{code}");
         assert!(
             code.contains(
                 "match __l0.as_slice() { [__l1, ..] => { match __l1.as_slice() { [x] => {"

@@ -134,10 +134,10 @@ pub fn to_base(x: i64, base: i64) -> String {
     digits.into_iter().collect()
 }
 
-pub fn byte_size(x: i64) -> i64 {
+pub fn byte_size(_x: i64) -> i64 {
     std::mem::size_of::<i64>() as i64
 }
 
-pub fn bit_size(x: i64) -> i64 {
+pub fn bit_size(_x: i64) -> i64 {
     std::mem::size_of::<i64>() as i64 * 8
 }
