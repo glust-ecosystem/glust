@@ -1710,6 +1710,11 @@ fn branch_result(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
+    // A field read (`True -> l.to`) moves the field out of a record that the
+    // code after the case may still read, so it is cloned, as in a `let`.
+    if is_field_access(then) {
+        return owned_expr(then, generics, ctx);
+    }
     if let TypedExpr::Var { constructor, .. } = then {
         if let gleam_core::type_::ValueConstructorVariant::LocalVariable { location, .. } =
             &constructor.variant
@@ -1731,12 +1736,7 @@ fn block_result(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
-    match expr {
-        TypedExpr::RecordAccess { .. }
-        | TypedExpr::PositionalAccess { .. }
-        | TypedExpr::TupleIndex { .. } => owned_expr(expr, generics, ctx),
-        _ => branch_result(expr, block_start, generics, ctx),
-    }
+    branch_result(expr, block_start, generics, ctx)
 }
 
 /// A clause's `if` guard joined with the checks its pattern needs (string
@@ -3302,6 +3302,15 @@ mod tests {
         assert!(code.contains("|__c0, __c1| Local { name: __c0, size: __c1 }"), "{code}");
         // Rust can call a tuple struct, so it stays a path.
         assert!(code.contains(", Wrap)"), "{code}");
+    }
+
+    #[test]
+    fn field_read_as_branch_value_is_cloned() {
+        let code = compile(
+            "pub type L {\n  L(from: String, to: String)\n}\n\npub fn f(l: L, me: String) -> String {\n  let other = case l.from == me {\n    True -> l.to\n    False -> l.from\n  }\n  other <> l.from\n}\n",
+        );
+        assert!(code.contains("l.to.clone()"), "{code}");
+        assert!(code.contains("l.from.clone()\n"), "{code}");
     }
 
     #[test]
