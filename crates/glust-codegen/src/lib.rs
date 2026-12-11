@@ -54,6 +54,13 @@ pub(crate) struct Context {
     /// `crate::ports_crypto::FN`. Populated from `[ffi.mappings]` entries
     /// that carry a `module` (port) target.
     pub(crate) external_routing: HashMap<String, String>,
+    /// While a clause guard is rendered: variables a pattern bound at a
+    /// boxed field (a field that leads back to its own type, see
+    /// `typed::constructor_boxing`). They are still `Box`es there, so a use
+    /// reads through the box.
+    pub(crate) boxed_bindings: std::cell::RefCell<HashSet<String>>,
+    /// Whether the module's code calls `__unbox`, which is then emitted.
+    pub(crate) uses_unbox: std::cell::Cell<bool>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -82,6 +89,8 @@ impl Context {
             captured_bindings: std::cell::RefCell::new(HashSet::new()),
             block_start: std::cell::Cell::new(None),
             external_routing: HashMap::new(),
+            boxed_bindings: std::cell::RefCell::new(HashSet::new()),
+            uses_unbox: std::cell::Cell::new(false),
         };
 
         for targeted in &module.definitions {
@@ -119,6 +128,8 @@ impl Context {
             captured_bindings: std::cell::RefCell::new(HashSet::new()),
             block_start: std::cell::Cell::new(None),
             external_routing: HashMap::new(),
+            boxed_bindings: std::cell::RefCell::new(HashSet::new()),
+            uses_unbox: std::cell::Cell::new(false),
         };
 
         for import in imports {

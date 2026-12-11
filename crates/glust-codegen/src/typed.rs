@@ -21,9 +21,11 @@ use crate::{binop_code, escape_string, rust_visibility, var_to_rust, Constructor
 /// Generate Rust source for a fully typed Gleam module.
 ///
 /// Standalone entry point used by tests and single-module builds; the
-/// `interfaces` map is empty so cross-module record resolution is unavailable.
+/// `interfaces` map holds only the module itself (its own types decide which
+/// fields are boxed), so cross-module record resolution is unavailable.
 pub fn generate_typed_module(module: &TypedModule) -> Result<String> {
-    generate_typed_module_inner(module, &HashMap::new(), &HashMap::new())
+    let own = HashMap::from([(module.name.to_string(), module.type_info.clone())]);
+    generate_typed_module_inner(module, &own, &HashMap::new())
 }
 
 /// Generate Rust for every module of a package, resolving imported types and
@@ -160,6 +162,16 @@ fn generate_typed_module_inner(
         out.newline();
     }
 
+    // Patterns look inside a boxed field through a borrow (see
+    // `PatternRender::render_boxed`); `&Box<T>` and `&&Box<T>` both coerce
+    // to the argument.
+    if ctx.uses_unbox.get() {
+        out.push_line("#[allow(dead_code)]");
+        out.push_line("fn __unbox<T>(boxed: &Box<T>) -> &T {");
+        out.push_line_indented("boxed".to_string());
+        out.push_line("}");
+    }
+
     Ok(out.finish())
 }
 
@@ -203,6 +215,16 @@ fn generate_custom_type(
     out.push_line("#[derive(Clone, Debug, PartialEq)]");
 
     let params = typed_params(&ty.typed_parameters);
+    // A field that leads back to this type is a `Box` (see
+    // `constructor_boxing`).
+    let boxed = |constructor: &gleam_core::ast::RecordConstructor<Arc<Type>>, index: usize, rust: String| {
+        let boxing = constructor_boxing(current_module, &ty.name, &constructor.name, ctx);
+        if boxing.get(index).copied().unwrap_or(false) {
+            format!("Box<{rust}>")
+        } else {
+            rust
+        }
+    };
     let generic = if params.is_empty() {
         String::new()
     } else {
@@ -221,9 +243,10 @@ fn generate_custom_type(
             let fields = constructor
                 .arguments
                 .iter()
-                .map(|arg| {
+                .enumerate()
+                .map(|(i, arg)| {
                     rust_type_params(&arg.type_, &params, current_module, ctx)
-                        .map(|ty| format!("{field_publicity}{ty}"))
+                        .map(|ty| format!("{field_publicity}{}", boxed(constructor, i, ty)))
                 })
                 .collect::<Result<Vec<_>>>()?;
             out.push_line(format!(
@@ -237,9 +260,9 @@ fn generate_custom_type(
             out.push_line(format!("{publicity}struct {}{generic} {{", ty.name));
             {
                 let _indent = out.indent();
-                for arg in &constructor.arguments {
+                for (i, arg) in constructor.arguments.iter().enumerate() {
                     let (label, ty) = labelled_arg_type(arg, &params, current_module, ctx)?;
-                    out.push_line(format!("{field_publicity}{label}: {ty},"));
+                    out.push_line(format!("{field_publicity}{label}: {},", boxed(constructor, i, ty)));
                 }
             }
             out.push_line("}");
@@ -275,9 +298,10 @@ fn generate_custom_type(
                 let fields = constructor
                     .arguments
                     .iter()
-                    .map(|arg| {
+                    .enumerate()
+                    .map(|(i, arg)| {
                         let (label, ty) = labelled_arg_type(arg, &params, current_module, ctx)?;
-                        Ok(format!("{label}: {ty}"))
+                        Ok(format!("{label}: {}", boxed(constructor, i, ty)))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 out.push_line(format!("{} {{ {} }},", constructor.name, fields.join(", ")));
@@ -286,7 +310,11 @@ fn generate_custom_type(
             let fields = constructor
                 .arguments
                 .iter()
-                .map(|arg| rust_type_params(&arg.type_, &params, current_module, ctx))
+                .enumerate()
+                .map(|(i, arg)| {
+                    rust_type_params(&arg.type_, &params, current_module, ctx)
+                        .map(|ty| boxed(constructor, i, ty))
+                })
                 .collect::<Result<Vec<_>>>()?;
             out.push_line(format!("{}({}),", constructor.name, fields.join(", ")));
         }
@@ -599,10 +627,18 @@ fn emit_statements(
                     out.push_line("{");
                     out.push_line(format!("let __value = {value};"));
                     out.push_line(format!("let {pattern} = __value.clone();"));
+                    let unbox = renderer.let_statements();
+                    if !unbox.is_empty() {
+                        out.push_line(unbox);
+                    }
                     out.push_line("__value");
                     out.push_line("}");
                 } else {
                     out.push_line(format!("let {pattern} = {value};"));
+                    let unbox = renderer.let_statements();
+                    if !unbox.is_empty() {
+                        out.push_line(unbox);
+                    }
                 }
             }
             Statement::Use(use_) => {
@@ -685,6 +721,7 @@ fn emit_assert(
 
     let pattern = renderer.render_top(&assignment.pattern, borrow_subject)?;
     let string_guard = renderer.guard_with(None);
+    let unbox = renderer.let_statements();
     let guard = match string_guard {
         Some(extra) => format!(" if {extra}"),
         None => String::new(),
@@ -704,6 +741,9 @@ fn emit_assert(
     // Irrefutable patterns are plain `let` bindings.
     if pattern_is_irrefutable(&assignment.pattern) {
         out.push_line(format!("let {pattern} = {value};"));
+        if !unbox.is_empty() {
+            out.push_line(unbox);
+        }
         if tail {
             out.push_line(subject);
             out.push_line("}");
@@ -1006,6 +1046,10 @@ fn expr_to_rust(
                 // `Dog(name:)` and `Cat(name:)`, or a field that only the
                 // matched variant has) is read by matching on the variant.
                 Some(variants) => Ok(variant_field_access(&code, label, &variants)),
+                // A boxed field is read through its box.
+                None if struct_field_is_boxed(&record.type_(), label, ctx) => {
+                    Ok(format!("(*{code}.{label})"))
+                }
                 None => Ok(format!("{code}.{label}")),
             }
         }
@@ -1424,6 +1468,95 @@ struct RecordInfo {
     path: String,
     /// Field labels in declaration order; `None` for tuple-style fields.
     fields: Vec<Option<String>>,
+    /// Which fields are `Box`ed (see [`constructor_boxing`]). May be
+    /// shorter than `fields` (prelude constructors), meaning not boxed.
+    boxed: Vec<bool>,
+}
+
+impl RecordInfo {
+    fn is_boxed(&self, index: usize) -> bool {
+        self.boxed.get(index).copied().unwrap_or(false)
+    }
+
+    fn any_boxed(&self) -> bool {
+        self.boxed.iter().any(|boxed| *boxed)
+    }
+}
+
+/// Which fields of the constructor `constructor` of `module.type_name` Rust
+/// must hold in a `Box`: those whose type leads back to `type_name` (directly,
+/// or through options, tuples and other types of the same module) without
+/// passing through a list or a dict, which are already on the heap. Without
+/// the box, `type Tree { Branch(left: Tree, right: Tree) }` has infinite
+/// size (rustc E0072). Two types that hold each other both box the field.
+/// Recursion never crosses modules, because Gleam imports cannot form a
+/// cycle.
+fn constructor_boxing(module: &str, type_name: &str, constructor: &str, ctx: &Context) -> Vec<bool> {
+    let Some(variants) = ctx
+        .interfaces
+        .get(module)
+        .and_then(|interface| interface.types_value_constructors.get(type_name))
+    else {
+        return Vec::new();
+    };
+    let Some(variant) = variants.variants.iter().find(|v| v.name == constructor) else {
+        return Vec::new();
+    };
+    variant
+        .parameters
+        .iter()
+        .map(|field| leads_back(&field.type_, module, type_name, ctx, &mut Vec::new()))
+        .collect()
+}
+
+/// Whether a value of `ty` can hold a `module.owner` inline (see
+/// [`constructor_boxing`]). `seen` stops the walk at types already visited.
+fn leads_back(ty: &Type, module: &str, owner: &str, ctx: &Context, seen: &mut Vec<String>) -> bool {
+    match ty {
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => leads_back(type_, module, owner, ctx, seen),
+            _ => false,
+        },
+        Type::Tuple { elements } => elements.iter().any(|e| leads_back(e, module, owner, ctx, seen)),
+        Type::Fn { .. } => false,
+        Type::Named {
+            module: m,
+            name,
+            arguments,
+            ..
+        } => {
+            let heap = matches!(
+                (m.as_str(), name.as_str()),
+                ("gleam", "List") | ("gleam/dict", "Dict") | ("gleam/set", "Set")
+            );
+            if heap {
+                return false;
+            }
+            if m.as_str() == module && name.as_str() == owner {
+                return true;
+            }
+            if arguments.iter().any(|a| leads_back(a, module, owner, ctx, seen)) {
+                return true;
+            }
+            if m.as_str() != module || seen.iter().any(|s| s == name.as_str()) {
+                return false;
+            }
+            seen.push(name.to_string());
+            let Some(variants) = ctx
+                .interfaces
+                .get(module)
+                .and_then(|interface| interface.types_value_constructors.get(name.as_str()))
+            else {
+                return false;
+            };
+            variants.variants.iter().any(|variant| {
+                variant
+                    .parameters
+                    .iter()
+                    .any(|field| leads_back(&field.type_, module, owner, ctx, seen))
+            })
+        }
+    }
 }
 
 /// Resolve a record constructor to its Rust path and field labels.
@@ -1445,6 +1578,7 @@ fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<Re
         return Some(RecordInfo {
             path: path.to_string(),
             fields: vec![None; arity],
+            boxed: Vec::new(),
         });
     }
     let interface = ctx.interfaces.get(module.as_str())?;
@@ -1460,6 +1594,7 @@ fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<Re
                 .iter()
                 .map(|p| p.label.as_ref().map(|l| l.to_string()))
                 .collect(),
+            boxed: constructor_boxing(module, name, constructor_name, ctx),
         })
     } else {
         let variant = constructors
@@ -1473,6 +1608,7 @@ fn record_info(constructor_name: &str, type_: &Type, ctx: &Context) -> Option<Re
                 .iter()
                 .map(|p| p.label.as_ref().map(|l| l.to_string()))
                 .collect(),
+            boxed: constructor_boxing(module, name, constructor_name, ctx),
         })
     }
 }
@@ -1497,6 +1633,7 @@ fn enum_variants(type_: &Type, ctx: &Context) -> Option<Vec<RecordInfo>> {
                     } if type_name.as_str() == name.as_str() => Some(RecordInfo {
                         path: format!("{type_name}::{variant}"),
                         fields: fields.clone(),
+                        boxed: constructor_boxing(&ctx.current_module, type_name, variant, ctx),
                     }),
                     _ => None,
                 })
@@ -1522,6 +1659,7 @@ fn enum_variants(type_: &Type, ctx: &Context) -> Option<Vec<RecordInfo>> {
                             .iter()
                             .map(|p| p.label.as_ref().map(|l| l.to_string()))
                             .collect(),
+                        boxed: constructor_boxing(module, name, &variant.name, ctx),
                     })
                     .collect(),
             )
@@ -1536,8 +1674,15 @@ fn enum_variants(type_: &Type, ctx: &Context) -> Option<Vec<RecordInfo>> {
 fn variant_field_access(code: &str, label: &str, variants: &[RecordInfo]) -> String {
     let mut arms: Vec<String> = variants
         .iter()
-        .filter(|v| v.fields.iter().any(|f| f.as_deref() == Some(label)))
-        .map(|v| format!("{} {{ {label}, .. }} => {label}.clone()", v.path))
+        .filter_map(|v| {
+            let index = v.fields.iter().position(|f| f.as_deref() == Some(label))?;
+            // `label` is a reference to the field; a boxed one is `&Box<T>`.
+            Some(if v.is_boxed(index) {
+                format!("{} {{ {label}, .. }} => (**{label}).clone()", v.path)
+            } else {
+                format!("{} {{ {label}, .. }} => {label}.clone()", v.path)
+            })
+        })
         .collect();
     if arms.len() < variants.len() {
         arms.push("_ => unreachable!(\"the typer narrowed the variant\")".to_string());
@@ -1550,12 +1695,49 @@ fn variant_field_access(code: &str, label: &str, variants: &[RecordInfo]) -> Str
     )
 }
 
+/// Whether `label` is a boxed field of a type Glust renders as a struct
+/// (one constructor with fields).
+fn struct_field_is_boxed(type_: &Type, label: &str, ctx: &Context) -> bool {
+    let type_ = match type_ {
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => return struct_field_is_boxed(type_, label, ctx),
+            _ => return false,
+        },
+        other => other,
+    };
+    let Type::Named { module, name, .. } = type_ else {
+        return false;
+    };
+    let Some(variants) = ctx
+        .interfaces
+        .get(module.as_str())
+        .and_then(|interface| interface.types_value_constructors.get(name.as_str()))
+    else {
+        return false;
+    };
+    let [variant] = variants.variants.as_slice() else {
+        return false;
+    };
+    let Some(index) = variant
+        .parameters
+        .iter()
+        .position(|p| p.label.as_deref() == Some(label))
+    else {
+        return false;
+    };
+    constructor_boxing(module, name, &variant.name, ctx)
+        .get(index)
+        .copied()
+        .unwrap_or(false)
+}
+
 fn local_record_info(constructor_name: &str, ctx: &Context) -> Option<RecordInfo> {
     let ref_ = ctx.constructors.get(constructor_name)?;
     Some(match ref_ {
         ConstructorRef::Struct { type_name, fields } => RecordInfo {
             path: type_name.clone(),
             fields: fields.clone(),
+            boxed: constructor_boxing(&ctx.current_module, type_name, constructor_name, ctx),
         },
         ConstructorRef::Variant {
             type_name,
@@ -1564,6 +1746,7 @@ fn local_record_info(constructor_name: &str, ctx: &Context) -> Option<RecordInfo
         } => RecordInfo {
             path: format!("{type_name}::{variant}"),
             fields: fields.clone(),
+            boxed: constructor_boxing(&ctx.current_module, type_name, variant, ctx),
         },
     })
 }
@@ -1579,10 +1762,20 @@ fn record_call_to_rust(
 ) -> Result<String> {
     // Constructors without field labels (tuple structs, unlabelled variants,
     // `option.Some(x)`) are called positionally.
+    // A boxed field (see `constructor_boxing`) takes `Box::new(value)`.
+    let field_value = |i: usize, arg: &CallArg<TypedExpr>, generics: &mut HashMap<u64, String>| {
+        let code = render_arg(arg, generics, ctx)?;
+        Ok::<_, anyhow::Error>(if info.is_boxed(i) {
+            format!("Box::new({code})")
+        } else {
+            code
+        })
+    };
     if info.fields.iter().all(|field| field.is_none()) {
         let args = arguments
             .iter()
-            .map(|arg| render_arg(arg, generics, ctx))
+            .enumerate()
+            .map(|(i, arg)| field_value(i, arg, generics))
             .collect::<Result<Vec<_>>>()?;
         return Ok(format!("{}({})", info.path, args.join(", ")));
     }
@@ -1592,7 +1785,7 @@ fn record_call_to_rust(
         .iter()
         .enumerate()
         .map(|(i, arg)| {
-            let code = render_arg(arg, generics, ctx)?;
+            let code = field_value(i, arg, generics)?;
             let label = match &arg.label {
                 Some(label) => label.to_string(),
                 None => match info.fields.get(i).cloned().flatten() {
@@ -1609,7 +1802,8 @@ fn record_call_to_rust(
     } else {
         let args = arguments
             .iter()
-            .map(|arg| render_arg(arg, generics, ctx))
+            .enumerate()
+            .map(|(i, arg)| field_value(i, arg, generics))
             .collect::<Result<Vec<_>>>()?;
         Ok(format!("{}({})", info.path, args.join(", ")))
     }
@@ -1805,11 +1999,13 @@ fn case_guard(
     renderer: &PatternRender,
     ctx: &Context,
 ) -> Result<String> {
+    let marks = renderer.enter_guard();
     let user = match guard {
-        Some(guard) => Some(guard_to_rust(guard, ctx)?),
-        None => None,
+        Some(guard) => guard_to_rust(guard, ctx).map(Some),
+        None => Ok(None),
     };
-    Ok(match renderer.guard_with(user) {
+    renderer.leave_guard(marks);
+    Ok(match renderer.guard_with(user?) {
         Some(guard) => format!(" if {guard}"),
         None => String::new(),
     })
@@ -2009,6 +2205,16 @@ struct PatternRender<'a> {
     counter: usize,
     guards: Vec<String>,
     lifts: Vec<Lift>,
+    /// Whether the pattern being rendered matches a reference (inside a
+    /// slice pattern, or below a borrowed `as`), so its bindings are
+    /// references.
+    borrowed: bool,
+    /// Variables bound at a boxed field: `(Rust name, Gleam name, borrowed)`.
+    /// The body starts by taking each out of its box.
+    unboxed: Vec<(String, String, bool)>,
+    /// Variables bound inside a pattern below an owned boxed field. The body
+    /// owns them, but the guard sees them through a borrow.
+    guard_borrowed: Vec<String>,
 }
 
 /// A list pattern below a constructor, tuple or another list (`Ok([a])`,
@@ -2025,6 +2231,12 @@ struct Lift {
     /// Statements that turn the pattern's bindings into the values the body
     /// expects (bit array bytes become `Int`s).
     prelude: String,
+    /// The expression the guard checks instead of `view`, when the two
+    /// differ: a boxed field is moved out of its box in the body (`*__bx0`)
+    /// but only borrowed in the guard (`__unbox(&__bx0)`).
+    guard_view: Option<String>,
+    /// A pattern below a boxed field (see `PatternRender::render_boxed`).
+    boxed: bool,
 }
 
 impl<'a> PatternRender<'a> {
@@ -2034,6 +2246,108 @@ impl<'a> PatternRender<'a> {
             counter: 0,
             guards: Vec::new(),
             lifts: Vec::new(),
+            borrowed: false,
+            unboxed: Vec::new(),
+            guard_borrowed: Vec::new(),
+        }
+    }
+
+    /// Statements that take each variable bound at a boxed field out of its
+    /// box: `let left = *left;`, or `let left = __unbox(&left);` when the
+    /// pattern matched a reference.
+    fn unbox_statements(&self) -> String {
+        self.unboxed
+            .iter()
+            .map(|(name, _, borrowed)| {
+                if *borrowed {
+                    self.ctx.uses_unbox.set(true);
+                    format!("#[allow(unused_variables)] let {name} = __unbox(&{name}); ")
+                } else {
+                    // A variable used only by the guard is unused here.
+                    format!("#[allow(unused_variables)] let {name} = *{name}; ")
+                }
+            })
+            .collect()
+    }
+
+    /// For a plain `let`, which has no arm to wrap: the statements that bind
+    /// the patterns below boxed fields, then `unbox_statements`.
+    fn let_statements(&self) -> String {
+        let mut out: String = self
+            .lifts
+            .iter()
+            .filter(|lift| lift.boxed)
+            .map(|lift| format!("let {} = {}; {}", lift.pattern, lift.view, lift.prelude))
+            .collect();
+        out.push_str(&self.unbox_statements());
+        out
+    }
+
+    /// Mark, for the rendering of a guard, the variables of this pattern
+    /// that are boxed or borrowed only there. Returns what to undo with
+    /// [`PatternRender::leave_guard`].
+    fn enter_guard(&self) -> (Vec<String>, Vec<String>) {
+        let mut boxed = Vec::new();
+        let mut borrowed = Vec::new();
+        for (_, name, _) in &self.unboxed {
+            if self.ctx.boxed_bindings.borrow_mut().insert(name.clone()) {
+                boxed.push(name.clone());
+            }
+        }
+        for name in &self.guard_borrowed {
+            if self.ctx.borrowed_bindings.borrow_mut().insert(name.clone()) {
+                borrowed.push(name.clone());
+            }
+        }
+        (boxed, borrowed)
+    }
+
+    fn leave_guard(&self, (boxed, borrowed): (Vec<String>, Vec<String>)) {
+        for name in boxed {
+            self.ctx.boxed_bindings.borrow_mut().remove(&name);
+        }
+        for name in borrowed {
+            self.ctx.borrowed_bindings.borrow_mut().remove(&name);
+        }
+    }
+
+    /// Render the pattern of a boxed field (see `constructor_boxing`). A
+    /// variable binds the `Box`, which the body opens (`unbox_statements`);
+    /// any other pattern cannot look inside a `Box` in Rust, so the box is
+    /// bound to a fresh `__bxN` and the pattern is lifted (see [`Lift`]),
+    /// matched against `*__bxN` in the body and `__unbox(&__bxN)` in the
+    /// guard.
+    fn render_boxed(&mut self, pattern: &Pattern<Arc<Type>>) -> Result<String> {
+        match pattern {
+            Pattern::Discard { .. } => Ok("_".to_string()),
+            Pattern::Variable { name, .. } => {
+                let ident = crate::rust_ident(name);
+                self.unboxed.push((ident.clone(), name.to_string(), self.borrowed));
+                Ok(ident)
+            }
+            _ => {
+                let binder = format!("__bx{}", self.counter);
+                self.counter += 1;
+                self.ctx.uses_unbox.set(true);
+                let view = if self.borrowed {
+                    format!("__unbox(&{binder})")
+                } else {
+                    format!("*{binder}")
+                };
+                if !self.borrowed {
+                    collect_all_vars(pattern, &mut self.guard_borrowed);
+                }
+                let slot = self.lifts.len();
+                self.lifts.push(Lift {
+                    guard_view: Some(format!("__unbox(&{binder})")),
+                    boxed: true,
+                    view,
+                    pattern: String::new(),
+                    prelude: String::new(),
+                });
+                self.lifts[slot].pattern = self.render(pattern)?;
+                Ok(binder)
+            }
         }
     }
 
@@ -2053,12 +2367,10 @@ impl<'a> PatternRender<'a> {
                 "" => inner,
                 prelude => format!("{{ {prelude}{inner} }}"),
             });
+            let view = lift.guard_view.as_deref().unwrap_or(&lift.view);
             Some(match inner {
-                Some(inner) => format!(
-                    "matches!({}, {} if {inner})",
-                    lift.view, lift.pattern
-                ),
-                None => format!("matches!({}, {})", lift.view, lift.pattern),
+                Some(inner) => format!("matches!({view}, {} if {inner})", lift.pattern),
+                None => format!("matches!({view}, {})", lift.pattern),
             })
         });
         // The check only tests the shape; the variables it binds are bound
@@ -2075,9 +2387,17 @@ impl<'a> PatternRender<'a> {
     /// Wrap an arm's body so that variables inside lifted list patterns are
     /// bound. Without lifts the body is unchanged.
     fn wrap(&self, body: String) -> String {
+        let unbox = self.unbox_statements();
+        let body = if unbox.is_empty() {
+            body
+        } else {
+            format!("{{ {unbox}{body} }}")
+        };
         self.lifts.iter().rev().fold(body, |body, lift| {
+            // Below a box, a variable may serve only the guard.
+            let allow = if lift.boxed { "#[allow(unused_variables)] " } else { "" };
             format!(
-                "match {} {{ {} => {{ {}{body} }}, #[allow(unreachable_patterns)] _ => unreachable!() }}",
+                "match {} {{ {allow}{} => {{ {}{body} }}, #[allow(unreachable_patterns)] _ => unreachable!() }}",
                 lift.view, lift.pattern, lift.prelude
             )
         })
@@ -2106,6 +2426,17 @@ impl<'a> PatternRender<'a> {
         let Pattern::List { elements, tail, .. } = pattern else {
             bail!("expected a list pattern");
         };
+        let outer = std::mem::replace(&mut self.borrowed, true);
+        let items = self.render_slice_items(elements, tail);
+        self.borrowed = outer;
+        items
+    }
+
+    fn render_slice_items(
+        &mut self,
+        elements: &[Pattern<Arc<Type>>],
+        tail: &Option<Box<gleam_core::ast::TailPattern<Arc<Type>>>>,
+    ) -> Result<String> {
         let mut items = elements
             .iter()
             .map(|p| self.render(p))
@@ -2130,6 +2461,8 @@ impl<'a> PatternRender<'a> {
         // renders, and their binders are bound by this pattern.
         let slot = self.lifts.len();
         self.lifts.push(Lift {
+            guard_view: None,
+            boxed: false,
             view: format!("{binder}.as_slice()"),
             pattern: String::new(),
             prelude: String::new(),
@@ -2184,6 +2517,8 @@ impl<'a> PatternRender<'a> {
             }
         }
         self.lifts.push(Lift {
+            guard_view: None,
+            boxed: false,
             view: format!("{binder}.as_slice()"),
             pattern: format!("[{}]", items.join(", ")),
             prelude,
@@ -2218,6 +2553,8 @@ impl<'a> PatternRender<'a> {
             prelude.push_str(&format!("let {name} = String::from({lit}); "));
         }
         self.lifts.push(Lift {
+            guard_view: None,
+            boxed: false,
             view: format!("{binder}.as_str().strip_prefix({lit})"),
             pattern,
             prelude,
@@ -2270,11 +2607,16 @@ impl<'a> PatternRender<'a> {
                 let name = crate::rust_ident(name);
                 let slot = self.lifts.len();
                 self.lifts.push(Lift {
+                    guard_view: None,
+                    boxed: false,
                     view: format!("&{name}"),
                     pattern: String::new(),
                     prelude: String::new(),
                 });
-                self.lifts[slot].pattern = self.render(pattern)?;
+                let outer = std::mem::replace(&mut self.borrowed, true);
+                let inner = self.render(pattern);
+                self.borrowed = outer;
+                self.lifts[slot].pattern = inner?;
                 Ok(name)
             }
             Pattern::Assign { name, pattern, .. } => Ok(format!(
@@ -2330,7 +2672,22 @@ impl<'a> PatternRender<'a> {
                 // leave guards that name binders no longer in the pattern.
                 let args = arguments
                     .iter()
-                    .map(|arg| self.render(&arg.value))
+                    .enumerate()
+                    .map(|(i, arg)| {
+                        // With `..`, a labelled argument's place is its field's.
+                        let field = arg
+                            .label
+                            .as_ref()
+                            .and_then(|label| {
+                                info.fields.iter().position(|f| f.as_deref() == Some(label.as_str()))
+                            })
+                            .unwrap_or(i);
+                        if info.is_boxed(field) {
+                            self.render_boxed(&arg.value)
+                        } else {
+                            self.render(&arg.value)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
 
                 if args.is_empty() {
@@ -2476,6 +2833,11 @@ fn is_list_type(ty: &Type) -> bool {
 fn guard_to_rust(guard: &ClauseGuard<Arc<Type>>, ctx: &Context) -> Result<String> {
     match guard {
         ClauseGuard::Var { name, type_, .. } => {
+            if ctx.boxed_bindings.borrow().contains(name.as_str()) {
+                // Bound at a boxed field: a `Box`, or a reference to one.
+                ctx.uses_unbox.set(true);
+                return Ok(format!("__unbox(&{}).clone()", crate::rust_ident(name)));
+            }
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
                 let name = crate::rust_ident(name);
                 if type_is_copy(type_) {
@@ -2592,6 +2954,7 @@ fn constant_to_rust_as(
                 prelude_constructor(name).map(|path| RecordInfo {
                     path: path.to_string(),
                     fields: vec![None; arguments.as_ref().map_or(0, Vec::len)],
+                    boxed: Vec::new(),
                 })
             });
             let Some(info) = info else {
@@ -2602,7 +2965,11 @@ fn constant_to_rust_as(
             };
             let args = arguments
                 .iter()
-                .map(|arg| constant_to_rust(&arg.value, ctx))
+                .enumerate()
+                .map(|(i, arg)| {
+                    let code = constant_to_rust(&arg.value, ctx)?;
+                    Ok(if info.is_boxed(i) { format!("Box::new({code})") } else { code })
+                })
                 .collect::<Result<Vec<_>>>()?;
             if info.fields.iter().all(Option::is_none) {
                 return Ok(format!("{}({})", info.path, args.join(", ")));
@@ -3288,6 +3655,24 @@ mod tests {
     }
 
     #[test]
+    fn recursive_fields_are_boxed() {
+        let code = compile(
+            "pub type Tree {\n  Leaf\n  Node(left: Tree, value: Int, right: List(Tree))\n}\n\npub type Chain {\n  Chain(head: Int, next: Result(Chain, Nil))\n}\n\npub fn grow(t: Tree) -> Tree {\n  Node(t, 1, [])\n}\n\npub fn left(t: Tree) -> Int {\n  case t {\n    Node(Node(_, v, _), _, _) -> v\n    Node(l, _, _) if l == Leaf -> 0\n    _ -> 1\n  }\n}\n\npub fn next(c: Chain) -> Result(Chain, Nil) {\n  c.next\n}\n",
+        );
+        // A field that leads back to its type is boxed; a list is not.
+        assert!(code.contains("Node { left: Box<Tree>, value: i64, right: Vec<Tree> }"), "{code}");
+        assert!(code.contains("next: Box<Result<Chain, ()>>"), "{code}");
+        assert!(code.contains("left: Box::new(t"), "{code}");
+        // A nested pattern below a box is lifted; a variable is unboxed.
+        assert!(code.contains("matches!(__unbox(&__bx0), Tree::Node"), "{code}");
+        assert!(code.contains("match *__bx0 {"), "{code}");
+        assert!(code.contains("__unbox(&l).clone() == Tree::Leaf"), "{code}");
+        assert!(code.contains("let l = *l;"), "{code}");
+        assert!(code.contains("(*c.next)"), "{code}");
+        assert!(code.contains("fn __unbox<T>(boxed: &Box<T>) -> &T"), "{code}");
+    }
+
+    #[test]
     fn generated_code_avoids_style_warnings() {
         let code = compile(
             "pub const limit = 3\n\npub type Who {\n  Agent(name: String)\n}\n\npub fn name(w: Who) -> String {\n  let Agent(name: name) = w\n  name\n}\n",
@@ -3714,7 +4099,8 @@ fn local_constructor_value(
         return None;
     }
     let info = local_record_info(name, ctx)?;
-    info.fields.iter().any(|field| field.is_some()).then(|| constructor_value(&info))
+    (info.fields.iter().any(|field| field.is_some()) || info.any_boxed())
+        .then(|| constructor_value(&info))
 }
 
 /// The type a constructor builds: the return type of a constructor that
@@ -3730,17 +4116,24 @@ fn constructed_type(type_: &Type) -> &Type {
 /// unlabelled variant is its path, which Rust can call; a constructor with
 /// labelled fields becomes a closure, `|__c0, __c1| Path { a: __c0, b: __c1 }`.
 fn constructor_value(info: &RecordInfo) -> String {
-    if info.fields.iter().all(|field| field.is_none()) {
+    if info.fields.iter().all(|field| field.is_none()) && !info.any_boxed() {
         return info.path.clone();
     }
     let params = (0..info.fields.len()).map(|i| format!("__c{i}")).collect::<Vec<_>>();
+    let value = |i: usize| {
+        if info.is_boxed(i) {
+            format!("Box::new(__c{i})")
+        } else {
+            format!("__c{i}")
+        }
+    };
     let fields = info
         .fields
         .iter()
         .enumerate()
         .map(|(i, field)| match field {
-            Some(label) => format!("{}: __c{i}", crate::rust_ident(label)),
-            None => format!("{i}: __c{i}"),
+            Some(label) => format!("{}: {}", crate::rust_ident(label), value(i)),
+            None => format!("{i}: {}", value(i)),
         })
         .collect::<Vec<_>>();
     format!("|{}| {} {{ {} }}", params.join(", "), info.path, fields.join(", "))
