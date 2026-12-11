@@ -125,3 +125,29 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+/// When type analysis fails and the untyped fallback fails as well, the
+/// type error is the headline. The fallback's complaint (here, a constant
+/// without an annotation) is unrelated and used to come first.
+#[test]
+fn a_type_error_is_shown_before_the_fallback_error() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/broken.gleam"),
+        "const names = [\"a\"]\n\nfn twice() { 1 }\n\nfn twice() { 2 }\n\npub fn main() { twice() }\n",
+    )
+    .unwrap();
+    let output = glust(&["build", "--path"], &project, &work);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let headline = stderr
+        .lines()
+        .find(|line| line.starts_with("Error:"))
+        .unwrap_or_default();
+    assert!(headline.contains("type analysis failed"), "{stderr}");
+    assert!(!headline.contains("annotation"), "{stderr}");
+    let duplicate = stderr.find("Duplicate definition").expect(&stderr);
+    let fallback = stderr.find("untyped fallback").expect(&stderr);
+    assert!(duplicate < fallback, "{stderr}");
+}

@@ -547,12 +547,14 @@ fn transpile_package(
                 })
                 .collect::<Result<_>>();
             // When the fallback fails too, the type error is the one to show:
-            // the fallback's message (often a missing annotation) hides it.
+            // the fallback's message (often a missing annotation) is about
+            // something else, so it comes last, as a note.
             match rust {
                 Ok(rust) => Ok((rust, None)),
-                Err(fallback_error) => Err(infer_error.context(format!(
-                    "type analysis failed, and the untyped fallback failed too ({fallback_error:#})"
-                ))),
+                Err(fallback_error) => Err(anyhow::anyhow!(
+                    "{infer_error:#}\n\n\
+                     (the untyped fallback could not build it either: {fallback_error:#})"
+                )),
             }
         }
     }
