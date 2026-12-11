@@ -1366,30 +1366,23 @@ fn record_call_to_rust(
             .collect::<Result<Vec<_>>>()?;
         return Ok(format!("{}({})", info.path, args.join(", ")));
     }
-    let labelled = arguments.iter().any(|arg| arg.label.is_some());
-    let named = if labelled {
-        arguments
-            .iter()
-            .filter(|arg| arg.label.is_some())
-            .map(|arg| {
-                let label = arg.label.as_ref().expect("filtered above");
-                let code = render_arg(arg, generics, ctx)?;
-                Ok(format!("{label}: {code}"))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        info.fields
-            .iter()
-            .zip(arguments.iter())
-            .map(|(label, arg)| {
-                let code = render_arg(arg, generics, ctx)?;
-                match label {
-                    Some(label) => Ok(format!("{label}: {code}")),
+    // The typer puts the arguments in field order, so `Point(1, label: "a",
+    // y: 2)` arrives as `x, y, label`; a label, when given, names its field.
+    let named = arguments
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            let code = render_arg(arg, generics, ctx)?;
+            let label = match &arg.label {
+                Some(label) => label.to_string(),
+                None => match info.fields.get(i).cloned().flatten() {
+                    Some(label) => label,
                     None => bail!("unlabelled argument to a record with unlabelled fields"),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
+                },
+            };
+            Ok(format!("{label}: {code}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     if info.fields.iter().any(|field| field.is_some()) {
         Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
@@ -2931,6 +2924,14 @@ mod tests {
         let code = compile("pub fn f(x: Int) -> Int {\n  x\n  |> echo\n  |> fn(n) { n + 1 }\n}\n");
         assert!(code.contains("let __echo = _pipe;"), "{code}");
         assert!(!code.contains("eprintln!(\"\");"), "{code}");
+    }
+
+    #[test]
+    fn mixed_labelled_record_arguments_keep_every_field() {
+        let code = compile(
+            "pub type Point {\n  Point(x: Int, y: Int, label: String)\n}\n\npub fn make() -> Point {\n  Point(7, label: \"a\", y: 8)\n}\n",
+        );
+        assert!(code.contains("Point { x: 7i64, y: 8i64, label: \"a\".to_string() }"), "{code}");
     }
 
     #[test]
