@@ -944,7 +944,11 @@ fn expr_to_rust(
                 {
                     let _indent = out.indent();
                     let record = expr_to_rust(updated_record, generics, ctx)?;
-                    out.push_line(format!("let {name} = {record};"));
+                    // `Details(..a.details, ...)`: binding the field by value
+                    // would move it out of `a`, which Gleam may use again. The
+                    // implicit fields are cloned one by one, so a borrow is enough.
+                    let borrow = if is_field_access(updated_record) { "&" } else { "" };
+                    out.push_line(format!("let {name} = {borrow}{record};"));
                     let call = render_call(constructor, arguments, type_, generics, ctx)?;
                     out.push_line(call);
                 }
@@ -1099,6 +1103,16 @@ fn is_string_constant_ref(constructor: &gleam_core::type_::ValueConstructor) -> 
         gleam_core::type_::ValueConstructorVariant::ModuleConstant { .. }
     ) && matches!(&*constructor.type_, Type::Named { module, name, .. }
         if module.as_str() == "gleam" && name.as_str() == "String")
+}
+
+/// Whether an expression reads a field out of a record or tuple.
+fn is_field_access(expr: &TypedExpr) -> bool {
+    matches!(
+        expr,
+        TypedExpr::RecordAccess { .. }
+            | TypedExpr::PositionalAccess { .. }
+            | TypedExpr::TupleIndex { .. }
+    )
 }
 
 fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
@@ -2711,6 +2725,14 @@ mod tests {
             code.contains("User { name: user.name.clone(), age: user.age + 1i64 }"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn record_update_of_a_field_leaves_the_owner_whole() {
+        let code = compile(
+            "pub type Inner {\n  Inner(name: String, age: Int)\n}\n\npub type Outer {\n  Outer(inner: Inner, tag: String)\n}\n\npub fn older(o: Outer) -> #(Inner, Outer) {\n  let i = Inner(..o.inner, age: 1)\n  #(i, o)\n}\n",
+        );
+        assert!(code.contains("= &o.inner;"), "{code}");
     }
 
     #[test]
