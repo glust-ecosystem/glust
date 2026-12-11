@@ -563,10 +563,17 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     // The body comes first: it decides whether the parameters must be
     // `'static` (a `case` of function type, see `fn_case`).
     let outer_dyn_fn = ctx.uses_dyn_fn.replace(false);
+    let params = function
+        .arguments
+        .iter()
+        .filter_map(|arg| arg.get_variable_name().map(|n| n.to_string()))
+        .collect();
+    let outer_params = ctx.function_params.replace(params);
     let mut body = Emitter::new();
     ctx.block_start.set(None);
     let emitted = emit_statements(&mut body, &function.body, &mut generics, ctx);
     let with_static = ctx.uses_dyn_fn.replace(outer_dyn_fn);
+    ctx.function_params.replace(outer_params);
     let generic_decl = declare(with_static);
     emitted?;
     out.push_line(format!(
@@ -863,6 +870,15 @@ fn expr_code(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
+    // A named function that returns a function, used as a value: a closure
+    // that boxes what it returns, as the function type says (see
+    // `rust_type`). Called directly, it is just itself.
+    let as_callee = ctx.callee.replace(false);
+    if !as_callee {
+        if let Some(code) = boxing_function_value(expr, generics, ctx)? {
+            return Ok(code);
+        }
+    }
     // `string.inspect` or `io.debug` passed as a function value
     // (`list.map(xs, string.inspect)`): a closure that knows the type.
     if let Some(printer) = inspecting_function(expr) {
@@ -991,8 +1007,18 @@ fn expr_code(
             Ok(out.finish_inline())
         }
         TypedExpr::Fn {
-            arguments, body, ..
+            arguments, body, type_, ..
         } => {
+            // A closure that returns a function returns it boxed, as its
+            // type says (see `rust_type`): `-> Rc<dyn Fn..>` and `Rc::new`.
+            let boxed_return = match returned_function(type_) {
+                Some(returned) => {
+                    ctx.uses_dyn_fn.set(true);
+                    let rendered = rust_type(&returned, generics, false, &ctx.current_module, ctx)?;
+                    Some(boxed_function(&rendered))
+                }
+                None => None,
+            };
             let params = arguments
                 .iter()
                 .map(|arg| {
@@ -1017,8 +1043,12 @@ fn expr_code(
             inside.push((body.first().location().start, body.last().location().end));
             let captures = closure_captures(body, &inside);
             let mut out = Emitter::new();
+            let header = match &boxed_return {
+                Some(ret) => format!("move |{}| -> {ret} {{ std::rc::Rc::new({{", params.join(", ")),
+                None => format!("move |{}| {{", params.join(", ")),
+            };
             if captures.is_empty() {
-                out.push_line(format!("move |{}| {{", params.join(", ")));
+                out.push_line(header.clone());
             } else {
                 out.push_line("{");
             }
@@ -1041,7 +1071,7 @@ fn expr_code(
                     };
                     out.push_line(format!("let {ident} = {value};"));
                 }
-                out.push_line(format!("move |{}| {{", params.join(", ")));
+                out.push_line(header);
             }
             // Inside the closure the captures are owned values, not pattern
             // borrows.
@@ -1067,7 +1097,7 @@ fn expr_code(
                 ctx.borrowed_bindings.borrow_mut().insert(name.clone());
             }
             result?;
-            out.push_line("}");
+            out.push_line(if boxed_return.is_some() { "}) }" } else { "}" });
             drop(_outer);
             if !captures.is_empty() {
                 out.push_line("}");
@@ -1341,10 +1371,21 @@ fn render_call(
         }
     }
 
-    let fun = expr_to_rust(fun, generics, ctx)?;
+    let named_callee = is_named_function(fun);
+    ctx.callee.set(true);
+    let fun = expr_to_rust(fun, generics, ctx);
+    ctx.callee.set(false);
+    let fun = fun?;
     let args = arguments
         .iter()
-        .map(|arg| render_arg(arg, generics, ctx))
+        .map(|arg| {
+            let code = render_arg(arg, generics, ctx)?;
+            if named_callee {
+                function_argument(code, &arg.value, generics, ctx)
+            } else {
+                Ok(code)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
     // An immediately-invoked closure (`a |> f(_, ...)` desugars to one) needs
     // parentheses: `(move |x| { ... })(_pipe)`, also when it is the block
@@ -1488,6 +1529,107 @@ fn inspecting_function(fun: &TypedExpr) -> Option<Printer> {
         ("gleam/io", "debug") => Some(Printer::Debug),
         _ => None,
     }
+}
+
+/// Whether `expr` names a function defined with `fn` (here, imported by
+/// name, or qualified), not a local variable or a constructor.
+fn is_named_function(expr: &TypedExpr) -> bool {
+    match expr {
+        TypedExpr::Var { constructor, .. } => matches!(
+            constructor.variant,
+            gleam_core::type_::ValueConstructorVariant::ModuleFn { .. }
+        ),
+        TypedExpr::ModuleSelect { constructor, .. } => matches!(
+            constructor,
+            gleam_core::type_::ModuleValueConstructor::Fn { .. }
+        ),
+        _ => false,
+    }
+}
+
+/// A function value passed to a named function, whose parameter is
+/// `impl Fn`. A local function value may be an `Rc<dyn Fn>` (one returned
+/// by a function, see `rust_type`), which is not `Fn` itself, so it is
+/// called through a closure: `{ let __f = next; move || __f() }`. A closure
+/// literal, a named function or a parameter of the enclosing function is
+/// passed as it is.
+fn function_argument(
+    code: String,
+    value: &TypedExpr,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let parameter = matches!(value, TypedExpr::Var { name, .. }
+        if ctx.function_params.borrow().contains(name.as_str()));
+    if matches!(value, TypedExpr::Fn { .. })
+        || is_named_function(value)
+        || inspecting_function(value).is_some()
+        || parameter
+    {
+        return Ok(code);
+    }
+    let type_ = value.type_();
+    let Some((arguments, _)) = fn_parts(&type_) else {
+        return Ok(code);
+    };
+    let mut params = Vec::new();
+    let mut names = Vec::new();
+    for (i, argument) in arguments.iter().enumerate() {
+        let name = format!("__a{i}");
+        // A function-typed parameter is left for Rust to infer from the
+        // callee's `impl Fn` bound; a `fn` pointer type could be wrong.
+        if fn_parts(argument).is_some() {
+            params.push(name.clone());
+        } else {
+            let ty = rust_type(argument, generics, false, &ctx.current_module, ctx)?;
+            params.push(format!("{name}: {ty}"));
+        }
+        names.push(name);
+    }
+    Ok(format!(
+        "{{\nlet __f = {code};\nmove |{}| __f({})\n}}",
+        params.join(", "),
+        names.join(", ")
+    ))
+}
+
+/// A named function whose type returns a function, used as a value
+/// (`apply(make_adder)`), as a closure that calls it and boxes the result:
+/// `move |__a0: i64| -> Rc<dyn Fn(i64) -> i64> { Rc::new(make_adder(__a0)) }`.
+/// Called directly, such a function returns `impl Fn`; a value of its type
+/// must return `Rc<dyn Fn>`, as closures of that type do.
+fn boxing_function_value(
+    expr: &TypedExpr,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<Option<String>> {
+    let named = is_named_function(expr);
+    let type_ = expr.type_();
+    let Some(returned) = named.then(|| returned_function(&type_)).flatten() else {
+        return Ok(None);
+    };
+    let Some((arguments, _)) = fn_parts(&type_) else {
+        return Ok(None);
+    };
+    ctx.callee.set(true);
+    let path = expr_code(expr, generics, ctx);
+    ctx.callee.set(false);
+    let path = path?;
+    let params = arguments
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            rust_type(a, generics, false, &ctx.current_module, ctx).map(|t| format!("__a{i}: {t}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let names = (0..arguments.len()).map(|i| format!("__a{i}")).collect::<Vec<_>>();
+    let ret = boxed_function(&rust_type(&returned, generics, false, &ctx.current_module, ctx)?);
+    ctx.uses_dyn_fn.set(true);
+    Ok(Some(format!(
+        "move |{}| -> {ret} {{ std::rc::Rc::new({path}({})) }}",
+        params.join(", "),
+        names.join(", ")
+    )))
 }
 
 /// `string.inspect` or `io.debug` as a value of type `fn(t) -> ..`.
@@ -2433,14 +2575,15 @@ fn arm_result(
 /// `arm_result`): a closure that calls the chosen arm. The closure owns the
 /// `Rc`, so it is `Clone` like every Glust closure.
 fn fn_case(code: &str, type_: &Type, generics: &mut HashMap<u64, String>, ctx: &Context) -> Result<String> {
-    let Some((arguments, return_)) = fn_parts(type_) else {
+    let Some((arguments, _)) = fn_parts(type_) else {
         return Ok(code.to_string());
     };
     let args = arguments
         .iter()
         .map(|a| rust_type(a, generics, false, &ctx.current_module, ctx))
         .collect::<Result<Vec<_>>>()?;
-    let ret = rust_type(&return_, generics, false, &ctx.current_module, ctx)?;
+    // The whole type, so a returned function is boxed in it as well.
+    let boxed = boxed_function(&rust_type(type_, generics, false, &ctx.current_module, ctx)?);
     ctx.uses_dyn_fn.set(true);
     let names = (0..args.len()).map(|i| format!("__a{i}")).collect::<Vec<_>>();
     let params = names
@@ -2450,8 +2593,7 @@ fn fn_case(code: &str, type_: &Type, generics: &mut HashMap<u64, String>, ctx: &
         .collect::<Vec<_>>()
         .join(", ");
     Ok(format!(
-        "{{\nlet __arm: std::rc::Rc<dyn Fn({}) -> {ret}> = {code};\nmove |{params}| (*__arm)({})\n}}",
-        args.join(", "),
+        "{{\nlet __arm: {boxed} = {code};\nmove |{params}| (*__arm)({})\n}}",
         names.join(", ")
     ))
 }
@@ -3689,6 +3831,39 @@ fn closure_captures(body: &[TypedStatement], inside: &[(u32, u32)]) -> Vec<(Stri
 /// Render a `Type` as a Rust type annotation, allocating generic letters as
 /// they are first encountered. `as_param` marks a top-level function parameter
 /// so function types become `impl Fn`, allowing capturing closures.
+/// The function type that a function type returns, if it returns one:
+/// `fn(Int) -> fn() -> Int` gives `fn() -> Int`.
+fn returned_function(ty: &Type) -> Option<Arc<Type>> {
+    match ty {
+        Type::Fn { return_, .. } => {
+            let resolved = resolved_type(return_);
+            matches!(&*resolved, Type::Fn { .. }).then_some(resolved)
+        }
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => returned_function(type_),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Follow type variable links to the type they stand for.
+fn resolved_type(ty: &Arc<Type>) -> Arc<Type> {
+    if let Type::Var { type_ } = &**ty {
+        if let TypeVar::Link { type_ } = &*type_.borrow() {
+            return resolved_type(type_);
+        }
+    }
+    ty.clone()
+}
+
+/// `fn(A) -> R` (as `rust_type` renders a function type that is not a
+/// parameter) as `std::rc::Rc<dyn Fn(A) -> R>`.
+fn boxed_function(rendered: &str) -> String {
+    let signature = rendered.strip_prefix("fn").unwrap_or(rendered);
+    format!("std::rc::Rc<dyn Fn{signature}>")
+}
+
 fn rust_type(
     ty: &Type,
     generics: &mut HashMap<u64, String>,
@@ -3756,6 +3931,15 @@ fn rust_type(
                 .map(|a| rust_type(a, generics, false, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
             let ret = rust_type(return_, generics, false, current_module, ctx)?;
+            // A function returned by a function is boxed: it may be a
+            // capturing closure, which is no `fn` pointer, and Rust allows
+            // no `impl Fn` in the return of an `impl Fn` (E0562). Closures
+            // of this type wrap their result in `Rc::new` (`TypedExpr::Fn`).
+            let ret = if returned_function(ty).is_some() {
+                boxed_function(&ret)
+            } else {
+                ret
+            };
             // `Clone` lets a closure that captures this function be cloned
             // in turn (closures clone their captures, see `TypedExpr::Fn`).
             let head = if as_param { "impl Clone + Fn" } else { "fn" };
@@ -4044,6 +4228,32 @@ mod tests {
         assert!(code.contains("-> impl Clone + Fn(i64) -> i64"), "{code}");
         assert!(code.contains("let x = x.clone();"), "{code}");
         assert!(code.contains("move |y: i64|"), "{code}");
+    }
+
+    #[test]
+    fn a_function_returned_by_a_function_is_boxed() {
+        let code = compile(
+            "pub fn make_counter() -> fn(Int) -> fn() -> Int {\n  fn(start) { fn() { start + 1 } }\n}\n",
+        );
+        assert!(
+            code.contains("-> impl Clone + Fn(i64) -> std::rc::Rc<dyn Fn() -> i64>"),
+            "{code}"
+        );
+        assert!(
+            code.contains("move |start: i64| -> std::rc::Rc<dyn Fn() -> i64> { std::rc::Rc::new({"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn a_recursive_call_passes_its_function_parameter_as_it_is() {
+        // Wrapping `check` in a closure would make each recursive call
+        // instantiate `each_ok` with a new closure type, without end. Only
+        // `cargo build` sees that (monomorphization), not `cargo check`.
+        let code = compile(
+            "pub fn each_ok(items: List(a), check: fn(a) -> Bool) -> Bool {\n  case items {\n    [] -> True\n    [x, ..rest] -> check(x) && each_ok(rest, check)\n  }\n}\n",
+        );
+        assert!(!code.contains("let __f = check"), "{code}");
     }
 
     #[test]

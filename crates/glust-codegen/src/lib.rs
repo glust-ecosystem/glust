@@ -65,6 +65,15 @@ pub(crate) struct Context {
     /// type, whose arms are `Rc<dyn Fn>`; its type parameters are then
     /// `'static` (see `typed::fn_case`).
     pub(crate) uses_dyn_fn: std::cell::Cell<bool>,
+    /// Set while a call renders its callee, so a named function that
+    /// returns a function is called as itself, not through the boxing
+    /// closure it becomes as a value (see `typed::boxing_function_value`).
+    pub(crate) callee: std::cell::Cell<bool>,
+    /// The parameters of the function being generated. They are
+    /// `impl Fn`, never `Rc<dyn Fn>`, so they are passed on as they are
+    /// (see `typed::function_argument`); a recursive call that wrapped one
+    /// would never stop instantiating.
+    pub(crate) function_params: std::cell::RefCell<HashSet<String>>,
     /// Where `echo` says it is: the module's source file as Gleam names it
     /// (`src/app.gleam`) and the byte offset where each of its lines starts.
     pub(crate) echo_file: String,
@@ -100,6 +109,8 @@ impl Context {
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
+            callee: std::cell::Cell::new(false),
+            function_params: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
         };
@@ -142,6 +153,8 @@ impl Context {
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
+            callee: std::cell::Cell::new(false),
+            function_params: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
         };
