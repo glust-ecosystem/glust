@@ -299,9 +299,16 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
 
     // If the package defines a `main` function, emit a thin binary crate root
     // so the result is a runnable executable (`cargo run`).
+    // Like `gleam run`, the module named after the package also counts
+    // (`src/nabokov.gleam` in package `nabokov`).
     let main_module = transpiled
         .iter()
         .find(|(module, _)| matches!(module.as_str(), "crate_main" | "crate_lib"))
+        .or_else(|| {
+            transpiled.iter().find(|(module, code)| {
+                module.as_str() == name.as_str() && code.contains("pub fn main()")
+            })
+        })
         .map(|(module, _)| module.clone());
     if let Some(main_module) = main_module {
         // Gleam loops by recursion, and the generated Rust has no tail-call

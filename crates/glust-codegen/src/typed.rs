@@ -659,6 +659,10 @@ fn expr_to_rust(
                 }
             } else if let Some(path) = imported_record_path(name, constructor, ctx) {
                 Ok(path)
+            } else if is_string_constant_ref(constructor) {
+                // String constants are `&'static str` in Rust (see
+                // `generate_constant`); a use is a `String` value.
+                Ok(format!("{}.to_string()", var_to_rust(name, ctx)))
             } else if ctx.captured_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
             {
@@ -1072,12 +1076,21 @@ fn owned_expr(
 /// non-Copy concrete type (`String`, `Vec`, `Result`, `Option`, user types).
 /// Variables bound by a list pattern of a borrowed subject are already cloned
 /// (or dereferenced, for Copy types) when the variable expression is rendered.
+fn is_string_constant_ref(constructor: &gleam_core::type_::ValueConstructor) -> bool {
+    matches!(
+        constructor.variant,
+        gleam_core::type_::ValueConstructorVariant::ModuleConstant { .. }
+    ) && matches!(&*constructor.type_, Type::Named { module, name, .. }
+        if module.as_str() == "gleam" && name.as_str() == "String")
+}
+
 fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
     match expr {
         TypedExpr::Var {
             name, constructor, ..
         } => {
-            !ctx.borrowed_bindings.borrow().contains(name.as_str())
+            !is_string_constant_ref(constructor)
+                && !ctx.borrowed_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
         }
         // `a.title` moves the field out of `a`, which Gleam may use again,
@@ -2269,7 +2282,9 @@ fn rust_type(
                 .map(|a| rust_type(a, generics, false, current_module, ctx))
                 .collect::<Result<Vec<_>>>()?;
             let ret = rust_type(return_, generics, false, current_module, ctx)?;
-            let head = if as_param { "impl Fn" } else { "fn" };
+            // `Clone` lets a closure that captures this function be cloned
+            // in turn (closures clone their captures, see `TypedExpr::Fn`).
+            let head = if as_param { "impl Clone + Fn" } else { "fn" };
             Ok(format!("{head}({}) -> {ret}", args.join(", ")))
         }
         Type::Var { type_ } => match &*type_.borrow() {
@@ -2544,7 +2559,7 @@ mod tests {
     #[test]
     fn closures_clone_their_captures_and_move() {
         let code = compile("pub fn adder(x: Int) -> fn(Int) -> Int {\n  fn(y) { x + y }\n}\n");
-        assert!(code.contains("-> impl Fn(i64) -> i64"), "{code}");
+        assert!(code.contains("-> impl Clone + Fn(i64) -> i64"), "{code}");
         assert!(code.contains("let x = x.clone();"), "{code}");
         assert!(code.contains("move |y: i64|"), "{code}");
     }
@@ -2614,6 +2629,22 @@ mod tests {
     }
 
     #[test]
+    fn string_constants_are_strings_where_used() {
+        let code = compile(
+            "const sep = \", \"\n\npub fn f(a: String) -> String {\n  a <> sep\n}\n",
+        );
+        assert!(code.contains("sep.to_string()"), "{code}");
+    }
+
+    #[test]
+    fn closures_may_capture_function_parameters() {
+        let code = compile(
+            "fn twice(f: fn(Int) -> Int) -> fn(Int) -> Int {\n  fn(x) { f(f(x)) }\n}\n\npub fn main() -> Int {\n  twice(fn(x) { x + 1 })(1)\n}\n",
+        );
+        assert!(code.contains("f: impl Clone + Fn(i64) -> i64"), "{code}");
+    }
+
+    #[test]
     fn renders_record_update() {
         let code = compile(
             "pub type User {\n  User(name: String, age: Int)\n}\n\npub fn birthday(user: User) -> User {\n  User(..user, age: user.age + 1)\n}\n",
@@ -2636,7 +2667,7 @@ mod tests {
     #[test]
     fn higher_order_parameter_is_impl_fn() {
         let code = compile("pub fn twice(x: Int, f: fn(Int) -> Int) -> Int {\n  f(f(x))\n}\n");
-        assert!(code.contains("f: impl Fn(i64) -> i64"), "{code}");
+        assert!(code.contains("f: impl Clone + Fn(i64) -> i64"), "{code}");
     }
 
     #[test]
