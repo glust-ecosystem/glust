@@ -26,7 +26,7 @@ pub fn ends_with(string: String, suffix: String) -> Bool {
   todo
 }
 
-pub fn contains(string: String, substring: String) -> Bool {
+pub fn contains(does string: String, contain substring: String) -> Bool {
   todo
 }
 
@@ -42,11 +42,11 @@ pub fn trim_end(string: String) -> String {
   todo
 }
 
-pub fn replace(string: String, pattern: String, replacement: String) -> String {
+pub fn replace(in string: String, each pattern: String, with replacement: String) -> String {
   todo
 }
 
-pub fn split(string: String, separator: String) -> List(String) {
+pub fn split(string: String, on separator: String) -> List(String) {
   todo
 }
 
@@ -134,5 +134,25 @@ pub fn inspect(term: anything) -> String {
 }
 
 pub fn pop_grapheme(string: String) -> Result(#(String, String), Nil) {
+  todo
+}
+
+pub fn to_utf_codepoints(string: String) -> List(UtfCodepoint) {
+  todo
+}
+
+pub fn from_utf_codepoints(utf_codepoints: List(UtfCodepoint)) -> String {
+  todo
+}
+
+pub fn utf_codepoint(value: Int) -> Result(UtfCodepoint, Nil) {
+  todo
+}
+
+pub fn utf_codepoint_to_int(cp: UtfCodepoint) -> Int {
+  todo
+}
+
+pub fn to_option(string: String) -> Option(String) {
   todo
 }

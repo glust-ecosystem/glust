@@ -47,3 +47,27 @@ pub fn join(trees: List(StringTree), with sep: String) -> StringTree {
 pub fn is_empty(tree: StringTree) -> Bool {
   todo
 }
+
+pub fn lowercase(tree: StringTree) -> StringTree {
+  todo
+}
+
+pub fn uppercase(tree: StringTree) -> StringTree {
+  todo
+}
+
+pub fn reverse(tree: StringTree) -> StringTree {
+  todo
+}
+
+pub fn split(tree: StringTree, on pattern: String) -> List(StringTree) {
+  todo
+}
+
+pub fn replace(in tree: StringTree, each pattern: String, with substitute: String) -> StringTree {
+  todo
+}
+
+pub fn is_equal(a: StringTree, b: StringTree) -> Bool {
+  todo
+}

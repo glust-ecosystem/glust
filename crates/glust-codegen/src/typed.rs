@@ -1873,6 +1873,7 @@ fn inspect_code(
                 ("gleam", "Bool") => Ok(format!("{RT}::bool(*({value}))")),
                 ("gleam", "Nil") => Ok("\"Nil\".to_string()".to_string()),
                 ("gleam", "BitArray") => Ok(format!("{RT}::bit_array({value})")),
+                ("gleam", "UtfCodepoint") => Ok(format!("({value}).to_string()")),
                 ("gleam", "List") => {
                     let item = argument(0)?;
                     if is_named(&item, "gleam", "Int") {
@@ -4014,6 +4015,8 @@ fn rust_type(
                 ("Result", "gleam") => "Result",
                 ("Option", "gleam") | ("Option", "gleam/option") => "Option",
                 ("BitArray", "gleam") => "Vec<u8>",
+                // On Erlang a codepoint is a plain integer.
+                ("UtfCodepoint", "gleam") => "u32",
                 (other, _) if module.as_str() == current_module => other,
                 // Types from other modules are referenced by their original
                 // module path (`my/mod` → `crate::my_mod`), which is how the
@@ -4151,6 +4154,8 @@ fn rust_type_params(
                 ("Result", "gleam") => "Result",
                 ("Option", "gleam") | ("Option", "gleam/option") => "Option",
                 ("BitArray", "gleam") => "Vec<u8>",
+                // On Erlang a codepoint is a plain integer.
+                ("UtfCodepoint", "gleam") => "u32",
                 (other, _) if module.as_str() == current_module => other,
                 (other, _) => {
                     let rust_module = rust_module_name(module);

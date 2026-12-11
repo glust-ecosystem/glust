@@ -115,3 +115,48 @@ pub fn join(trees: Vec<StringTree>, with: String) -> StringTree {
 pub fn is_empty(tree: StringTree) -> bool {
     tree.byte_size() == 0
 }
+
+pub fn lowercase(tree: StringTree) -> StringTree {
+    from_string(tree.to_string().to_lowercase())
+}
+
+pub fn uppercase(tree: StringTree) -> StringTree {
+    from_string(tree.to_string().to_uppercase())
+}
+
+/// Reverses by `char`, as `string.reverse` does here (no grapheme clusters).
+pub fn reverse(tree: StringTree) -> StringTree {
+    from_string(tree.to_string().chars().rev().collect())
+}
+
+pub fn split(tree: StringTree, pattern: String) -> Vec<StringTree> {
+    crate::gleam_string::split(tree.to_string(), pattern)
+        .into_iter()
+        .map(from_string)
+        .collect()
+}
+
+pub fn replace(tree: StringTree, pattern: String, substitute: String) -> StringTree {
+    from_string(tree.to_string().replace(&pattern, &substitute))
+}
+
+/// Gleam's `string_tree.is_equal`: compares the text, not the shape.
+pub fn is_equal(a: StringTree, b: StringTree) -> bool {
+    a.to_string() == b.to_string()
+}
+
+#[cfg(test)]
+mod tree_text_tests {
+    use super::*;
+
+    #[test]
+    fn tree_text_helpers() {
+        let tree = from_strings(vec!["Hel".to_string(), "lo, you".to_string()]);
+        assert_eq!(to_string(uppercase(tree.clone())), "HELLO, YOU");
+        assert_eq!(to_string(replace(tree.clone(), "l".into(), "L".into())), "HeLLo, you");
+        let parts: Vec<String> = split(tree.clone(), ", ".into()).into_iter().map(to_string).collect();
+        assert_eq!(parts, vec!["Hello", "you"]);
+        assert!(is_equal(from_string("ab".into()), from_strings(vec!["a".into(), "b".into()])));
+        assert_eq!(to_string(reverse(from_string("abc".into()))), "cba");
+    }
+}

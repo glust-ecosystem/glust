@@ -2,6 +2,7 @@ import gleam/list
 import gleam/option.{type Option, Some, None}
 import gleam/string
 import gleam/int
+import gleam/order.{type Order}
 
 /// BitArrays are a sequence of binary data of any length.
 /// The `BitArray` type itself lives in the prelude, as in the standard library.
@@ -36,7 +37,7 @@ pub fn slice(
   from string: BitArray,
   at position: Int,
   take length: Int,
-) -> Option(BitArray) {
+) -> Result(BitArray, Nil) {
   todo
 }
 
@@ -47,7 +48,7 @@ pub fn is_utf8(bits: BitArray) -> Bool {
 
 /// Converts a bit array to a string.
 /// Returns an error if the bit array is invalid UTF-8 data.
-pub fn to_string(bits: BitArray) -> Option(String) {
+pub fn to_string(bits: BitArray) -> Result(String, Nil) {
   todo
 }
 
@@ -62,7 +63,7 @@ pub fn base64_encode(input: BitArray, padding: Bool) -> String {
 }
 
 /// Decodes a base 64 encoded string into a `BitArray`.
-pub fn base64_decode(encoded: String) -> Option(BitArray) {
+pub fn base64_decode(encoded: String) -> Result(BitArray, Nil) {
   todo
 }
 
@@ -72,7 +73,7 @@ pub fn base64_url_encode(input: BitArray, padding: Bool) -> String {
 }
 
 /// Decodes a base 64 encoded string with URL and filename safe alphabet into a `BitArray`.
-pub fn base64_url_decode(encoded: String) -> Option(BitArray) {
+pub fn base64_url_decode(encoded: String) -> Result(BitArray, Nil) {
   todo
 }
 
@@ -82,7 +83,7 @@ pub fn base16_encode(input: BitArray) -> String {
 }
 
 /// Decodes a base 16 encoded string into a `BitArray`.
-pub fn base16_decode(input: String) -> Option(BitArray) {
+pub fn base16_decode(input: String) -> Result(BitArray, Nil) {
   todo
 }
 
@@ -92,7 +93,7 @@ pub fn inspect(input: BitArray) -> String {
 }
 
 /// Compare two bit arrays as sequences of bytes.
-pub fn compare(a: BitArray, with b: BitArray) -> Int {
+pub fn compare(a: BitArray, with b: BitArray) -> Order {
   todo
 }
 

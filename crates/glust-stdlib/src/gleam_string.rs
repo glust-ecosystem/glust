@@ -263,3 +263,47 @@ mod pop_grapheme_tests {
         assert_eq!(pop_grapheme(String::new()), Err(()));
     }
 }
+
+/// Gleam's `string.to_utf_codepoints`: one codepoint per `char`.
+pub fn to_utf_codepoints(string: String) -> Vec<u32> {
+    string.chars().map(|c| c as u32).collect()
+}
+
+pub fn from_utf_codepoints(utf_codepoints: Vec<u32>) -> String {
+    utf_codepoints.into_iter().filter_map(char::from_u32).collect()
+}
+
+/// Gleam's `string.utf_codepoint`: `Error(Nil)` for surrogates, negative
+/// numbers and anything above U+10FFFF.
+pub fn utf_codepoint(value: i64) -> Result<u32, ()> {
+    u32::try_from(value)
+        .ok()
+        .and_then(char::from_u32)
+        .map(|c| c as u32)
+        .ok_or(())
+}
+
+pub fn utf_codepoint_to_int(cp: u32) -> i64 {
+    i64::from(cp)
+}
+
+/// Gleam's `string.to_option`: `None` for the empty string.
+pub fn to_option(string: String) -> Option<String> {
+    if string.is_empty() { None } else { Some(string) }
+}
+
+#[cfg(test)]
+mod codepoint_tests {
+    use super::*;
+
+    #[test]
+    fn codepoints_round_trip() {
+        assert_eq!(to_utf_codepoints("hé".to_string()), vec![104, 233]);
+        assert_eq!(from_utf_codepoints(vec![104, 233]), "hé");
+        assert_eq!(utf_codepoint(65), Ok(65));
+        assert_eq!(utf_codepoint(0xD800), Err(()));
+        assert_eq!(utf_codepoint(-1), Err(()));
+        assert_eq!(utf_codepoint(0x110000), Err(()));
+        assert_eq!(to_option(String::new()), None);
+    }
+}
