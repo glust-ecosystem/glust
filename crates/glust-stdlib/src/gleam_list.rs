@@ -84,6 +84,10 @@ pub fn flat_map<T, U>(list: Vec<T>, fun: impl Fn(T) -> Vec<U>) -> Vec<U> {
     list.into_iter().flat_map(fun).collect()
 }
 
+pub fn flatten<T>(lists: Vec<Vec<T>>) -> Vec<T> {
+    lists.into_iter().flatten().collect()
+}
+
 pub fn filter_map<T, U, E>(list: Vec<T>, fun: impl Fn(T) -> Result<U, E>) -> Vec<U> {
     list.into_iter().filter_map(|x| fun(x).ok()).collect()
 }

@@ -68,6 +68,10 @@ pub fn flat_map(over list: List(a), with fun: fn(a) -> List(b)) -> List(b) {
   todo
 }
 
+pub fn flatten(lists: List(List(a))) -> List(a) {
+  todo
+}
+
 pub fn filter_map(list: List(a), with fun: fn(a) -> Result(b, e)) -> List(b) {
   todo
 }
