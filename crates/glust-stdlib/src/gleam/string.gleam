@@ -128,3 +128,7 @@ pub fn to_graphemes(string: String) -> List(String) {
 pub fn crop(from string: String, before substring: String) -> String {
   todo
 }
+
+pub fn inspect(term: anything) -> String {
+  todo
+}

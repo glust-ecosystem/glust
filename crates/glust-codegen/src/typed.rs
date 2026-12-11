@@ -863,6 +863,11 @@ fn expr_code(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
+    // `string.inspect` or `io.debug` passed as a function value
+    // (`list.map(xs, string.inspect)`): a closure that knows the type.
+    if let Some(printer) = inspecting_function(expr) {
+        return inspecting_closure(printer, &expr.type_(), generics, ctx);
+    }
     match expr {
         TypedExpr::Int { value, .. } => Ok(format!("{value}i64")),
         TypedExpr::Float { value, .. } => Ok(value.to_string()),
@@ -1251,6 +1256,18 @@ fn render_call(
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
+    // `string.inspect(x)` and `io.debug(x)` print `x` as Gleam does, which
+    // needs its type: build the text here, as `echo` does.
+    if let (Some(printer), [argument]) = (inspecting_function(fun), arguments) {
+        let value = render_arg(argument, generics, ctx)?;
+        let text = inspect_code("&__inspected", &argument.value.type_(), &HashMap::new(), 0, ctx)?;
+        return Ok(match printer {
+            Printer::Inspect => format!("{{\nlet __inspected = {value};\n{text}\n}}"),
+            Printer::Debug => format!(
+                "{{\nlet __inspected = {value};\neprintln!(\"{{}}\", {text});\n__inspected\n}}"
+            ),
+        });
+    }
     // Constructor calls: `User(id: 5)`, `Green(5)`, `Ok(value)`.
     if let TypedExpr::Var { name, .. } = fun {
         if let Some(prelude) = prelude_constructor(name) {
@@ -1417,6 +1434,60 @@ fn pipe_step_to_rust(
 /// `echo value` prints the value to standard error and returns it, as Gleam
 /// does: the place (`src/app.gleam:12`) in grey and the message, then the
 /// value in Gleam's own text form (see `inspect_code`).
+/// The stdlib functions that print a value in Gleam's form.
+#[derive(Clone, Copy)]
+enum Printer {
+    /// `gleam/string.inspect`: the text.
+    Inspect,
+    /// `gleam/io.debug`: print the text to standard error, return the value.
+    Debug,
+}
+
+/// Whether `fun` is `string.inspect` or `io.debug`, called qualified
+/// (`string.inspect`) or imported by name (`inspect`).
+fn inspecting_function(fun: &TypedExpr) -> Option<Printer> {
+    let (module, name) = match fun {
+        TypedExpr::ModuleSelect {
+            module_name, label, ..
+        } => (module_name.as_str(), label.as_str()),
+        TypedExpr::Var { constructor, .. } => match &constructor.variant {
+            gleam_core::type_::ValueConstructorVariant::ModuleFn { module, name, .. } => {
+                (module.as_str(), name.as_str())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match (module, name) {
+        ("gleam/string", "inspect") => Some(Printer::Inspect),
+        ("gleam/io", "debug") => Some(Printer::Debug),
+        _ => None,
+    }
+}
+
+/// `string.inspect` or `io.debug` as a value of type `fn(t) -> ..`.
+fn inspecting_closure(
+    printer: Printer,
+    type_: &Type,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    let Some((arguments, _)) = fn_parts(type_) else {
+        bail!("string.inspect and io.debug as values need a known function type");
+    };
+    let [argument] = arguments.as_slice() else {
+        bail!("string.inspect and io.debug take one argument");
+    };
+    let rust_type = rust_type_params(argument, generics, &ctx.current_module, ctx)?;
+    let text = inspect_code("&__inspected", argument, &HashMap::new(), 0, ctx)?;
+    Ok(match printer {
+        Printer::Inspect => format!("move |__inspected: {rust_type}| {text}"),
+        Printer::Debug => format!(
+            "move |__inspected: {rust_type}| {{\neprintln!(\"{{}}\", {text});\n__inspected\n}}"
+        ),
+    })
+}
+
 fn echo_to_rust(
     value: Option<String>,
     type_: &Type,

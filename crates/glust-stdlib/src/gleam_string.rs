@@ -234,3 +234,11 @@ mod added_tests {
         assert_eq!(to_graphemes("añ".into()), vec!["a".to_string(), "ñ".to_string()]);
     }
 }
+
+/// Glust prints a value in Gleam's form at the call site, where it knows the
+/// value's type (`string.inspect(x)` becomes generated code, as `echo` does).
+/// This function is only reached if the generator missed a case; it then
+/// prints Rust's form, marked `//rust(..)` so the gap shows.
+pub fn inspect<T: std::fmt::Debug>(term: T) -> String {
+    crate::gleam_inspect::rust(&term)
+}
