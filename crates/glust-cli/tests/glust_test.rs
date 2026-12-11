@@ -186,7 +186,7 @@ fn a_code_generation_refusal_names_the_file_and_line() {
     let project = work.path().join("testing");
     std::fs::write(
         project.join("src/sized.gleam"),
-        "pub fn one() -> Int {\n  1\n}\n\npub fn wide(n: Int) -> BitArray {\n  <<n:size(16)>>\n}\n",
+        "pub fn one() -> Int {\n  1\n}\n\npub fn wide(n: Int) -> BitArray {\n  let m = n + 1\n  [m]\n  |> fn(_) { <<m:size(16)>> }\n}\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_glust"))
@@ -198,7 +198,32 @@ fn a_code_generation_refusal_names_the_file_and_line() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("sized.gleam:5:1: in function `wide` of module `sized`: bit array segments"),
+        // The place is the expression Glust refused (line 8, column 14),
+        // not only the definition it is in.
+        stderr.contains("sized.gleam:8:14: in function `wide` of module `sized`: bit array segments"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_refused_pattern_names_its_own_line_and_column() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/sized.gleam"),
+        "pub fn first(b: BitArray) -> Int {\n  case b {\n    <<>> -> 0\n    <<n:size(16), _:bytes>> -> n\n    _ -> 1\n  }\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("sized.gleam:4:5: in function `first` of module `sized`: bit array segments"),
         "{stderr}"
     );
 }

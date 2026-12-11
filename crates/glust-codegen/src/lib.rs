@@ -205,7 +205,7 @@ mod typed;
 
 pub use typed::{
     external_ffi_signatures, generate_typed_module, generate_typed_package,
-    generate_typed_package_with, generate_typed_package_with_routing, rust_module_name, SourceItem,
+    generate_typed_package_with, generate_typed_package_with_routing, rust_module_name, SourceItem, SourceSpan,
     FfiSignature,
 };
 

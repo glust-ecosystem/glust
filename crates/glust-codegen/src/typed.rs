@@ -196,6 +196,22 @@ impl std::fmt::Display for SourceItem {
     }
 }
 
+/// Where in the module's source the expression that failed starts: attached
+/// to an error as context, inside `SourceItem`. It shows as nothing in the
+/// message itself; a caller with the source text turns `offset` into a line
+/// and column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceSpan {
+    /// Byte offset of the expression's start in the module's source.
+    pub offset: u32,
+}
+
+impl std::fmt::Display for SourceSpan {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 fn generate_custom_type(
     out: &mut Emitter,
     ty: &gleam_core::ast::TypedCustomType,
@@ -819,7 +835,27 @@ fn pattern_is_irrefutable(pattern: &Pattern<Arc<Type>>) -> bool {
     }
 }
 
+/// An error from inside an expression carries that expression's place
+/// (`SourceSpan`). The innermost expression wins, so the CLI points at the
+/// exact expression Glust could not generate, not only at its definition.
 fn expr_to_rust(
+    expr: &TypedExpr,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    expr_code(expr, generics, ctx).map_err(|err| at_span(err, expr.location().start))
+}
+
+/// `err` with the place `offset` attached, unless a deeper place already is.
+fn at_span(err: anyhow::Error, offset: u32) -> anyhow::Error {
+    if err.downcast_ref::<SourceSpan>().is_some() {
+        err
+    } else {
+        err.context(SourceSpan { offset })
+    }
+}
+
+fn expr_code(
     expr: &TypedExpr,
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
@@ -2501,6 +2537,7 @@ impl<'a> PatternRender<'a> {
             }
             _ => self.render(pattern),
         }
+        .map_err(|err| at_span(err, pattern.location().start))
     }
 
     /// Render a list pattern as a slice pattern. Its elements are values, so
@@ -2651,7 +2688,13 @@ impl<'a> PatternRender<'a> {
         name
     }
 
+    /// Like `expr_to_rust`, an error names the innermost pattern it came
+    /// from (`SourceSpan`).
     fn render(&mut self, pattern: &Pattern<Arc<Type>>) -> Result<String> {
+        self.render_pattern(pattern).map_err(|err| at_span(err, pattern.location().start))
+    }
+
+    fn render_pattern(&mut self, pattern: &Pattern<Arc<Type>>) -> Result<String> {
         match pattern {
             Pattern::String { value, .. } => {
                 let name = format!("__s{}", self.counter);

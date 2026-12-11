@@ -857,9 +857,20 @@ fn at_source_line(err: anyhow::Error, sources: &[(Utf8PathBuf, Utf8PathBuf)]) ->
         .map(|(path, _)| path);
     let Some(path) = file else { return err };
     let Ok(code) = std::fs::read_to_string(path) else { return err };
-    let (line, column) = line_and_column(&code, item.offset as usize);
-    // One line, as Gleam writes it: place, definition, then the reason.
-    anyhow::anyhow!("{path}:{line}:{column}: {err:#}")
+    // The exact expression when the generator knows it, else the definition.
+    let offset = err
+        .downcast_ref::<glust_codegen::SourceSpan>()
+        .map_or(item.offset, |span| span.offset);
+    let (line, column) = line_and_column(&code, offset as usize);
+    // One line, as Gleam writes it: place, definition, then the reason. The
+    // span adds no words of its own, so empty parts are left out.
+    let message = err
+        .chain()
+        .map(|part| part.to_string())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(": ");
+    anyhow::anyhow!("{path}:{line}:{column}: {message}")
 }
 
 /// The 1-based line and column of a byte offset into `code`.
