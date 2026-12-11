@@ -590,19 +590,31 @@ fn emit_statements(
             Statement::Assert(assert) => {
                 // `assert bool_expr` — a plain boolean assertion.
                 let value = expr_to_rust(&assert.value, generics, ctx)?;
-                let message = match &assert.message {
-                    Some(TypedExpr::String { value, .. }) => {
-                        format!("assertion failed: {}", value)
-                    }
-                    Some(_) => bail!("dynamic `assert` messages are not supported yet"),
-                    None => "assertion failed".to_string(),
-                };
+                let fail = assert_panic(assert.message.as_ref(), generics, ctx)?;
                 let sep = if i == last { "" } else { ";" };
-                out.push_line(format!("if !({value}) {{ panic!(\"{message}\") }}{sep}"));
+                out.push_line(format!("if !({value}) {{ {fail} }}{sep}"));
             }
         }
     }
     Ok(())
+}
+
+/// The `panic!` for a failed `assert` or `let assert`. A literal message is
+/// written into the format string, as before; any other message is a
+/// `String` expression, evaluated only when the assertion fails.
+fn assert_panic(
+    message: Option<&TypedExpr>,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    Ok(match message {
+        Some(TypedExpr::String { value, .. }) => format!("panic!(\"assertion failed: {value}\")"),
+        Some(message) => format!(
+            "panic!(\"assertion failed: {{}}\", {})",
+            expr_to_rust(message, generics, ctx)?
+        ),
+        None => "panic!(\"assertion failed\")".to_string(),
+    })
 }
 
 /// Render `let assert pattern = value`, restructuring the rest of the block
@@ -625,11 +637,7 @@ fn emit_assert(
         AssignmentKind::Assert { message, .. } => message,
         _ => unreachable!("called for a non-assert assignment"),
     };
-    let panic_message = match message {
-        Some(TypedExpr::String { value, .. }) => format!("assertion failed: {value}"),
-        Some(_) => bail!("dynamic `assert` messages are not supported yet"),
-        None => "assertion failed".to_string(),
-    };
+    let fail = assert_panic(message.as_ref(), generics, ctx)?;
     let mut renderer = PatternRender::new(ctx);
 
     // A list pattern matches a `Vec` via slice patterns, which require a
@@ -692,7 +700,7 @@ fn emit_assert(
             arm.push_line("},");
             out.push_line(arm.finish_inline());
         }
-        out.push_line(format!("_ => panic!(\"{panic_message}\"),"));
+        out.push_line(format!("_ => {fail},"));
     }
     out.push_line("}");
     if tail {
@@ -1015,7 +1023,8 @@ fn expr_to_rust(
                 if let TypedExpr::String { value, .. } = boxed.as_ref() {
                     Ok(format!("todo!({})", escape_string(value)))
                 } else {
-                    bail!("dynamic `todo` messages are not supported yet")
+                    // As for `panic`: the message is a value, not a format.
+                    Ok(format!("todo!(\"{{}}\", {})", expr_to_rust(boxed, generics, ctx)?))
                 }
             }
             None => Ok("todo!()".to_string()),
@@ -1037,7 +1046,7 @@ fn expr_to_rust(
                 Some(expr) => Some(expr_to_rust(expr, generics, ctx)?),
                 None => None,
             };
-            echo_to_rust(value, message.as_deref())
+            echo_to_rust(value, message.as_deref(), generics, ctx)
         }
         TypedExpr::RecordUpdate {
             updated_record,
@@ -1253,23 +1262,30 @@ fn pipe_step_to_rust(
             expression: None,
             message,
             ..
-        } => echo_to_rust(Some(previous.to_string()), message.as_deref()),
+        } => echo_to_rust(Some(previous.to_string()), message.as_deref(), generics, ctx),
         _ => expr_to_rust(step, generics, ctx),
     }
 }
 
 /// `echo value` prints the value to standard error and returns it.
-fn echo_to_rust(value: Option<String>, message: Option<&TypedExpr>) -> Result<String> {
-    let text = match message {
-        Some(TypedExpr::String { value, .. }) => format!(" {value}"),
-        Some(_) => bail!("dynamic `echo` messages are not supported yet"),
-        None => String::new(),
+fn echo_to_rust(
+    value: Option<String>,
+    message: Option<&TypedExpr>,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    // A literal message goes into the format string; any other message is a
+    // `String` expression, printed through `{}`.
+    let (text, argument) = match message {
+        Some(TypedExpr::String { value, .. }) => (format!(" {value}"), String::new()),
+        Some(message) => (" {}".to_string(), format!(", {}", expr_to_rust(message, generics, ctx)?)),
+        None => (String::new(), String::new()),
     };
     match value {
         Some(value) => Ok(format!(
-            "{{\nlet __echo = {value};\neprintln!(\"__echo = {{__echo:?}}{text}\");\n__echo\n}}"
+            "{{\nlet __echo = {value};\neprintln!(\"__echo = {{__echo:?}}{text}\"{argument});\n__echo\n}}"
         )),
-        None => Ok(format!("{{\neprintln!(\"{text}\");\n}}")),
+        None => Ok(format!("{{\neprintln!(\"{text}\"{argument});\n}}")),
     }
 }
 
@@ -3562,6 +3578,19 @@ mod tests {
         );
         assert!(code.contains("fn r#try(r#match: i64) -> i64"), "{code}");
         assert!(code.contains("r#try(1i64)"), "{code}");
+    }
+
+    #[test]
+    fn dynamic_messages_are_values() {
+        let code = compile(
+            "pub fn f(n: Int, why: String) -> Int {\n  assert n > 0 as why\n  let assert 1 = n as { \"bad \" <> why }\n  echo n as why\n  todo as why\n}\n",
+        );
+        assert!(
+            code.contains("panic!(\"assertion failed: {}\", why)"),
+            "{code}"
+        );
+        assert!(code.contains("eprintln!(\"__echo = {__echo:?} {}\", why);"), "{code}");
+        assert!(code.contains("todo!(\"{}\", why)"), "{code}");
     }
 
     #[test]
