@@ -54,6 +54,19 @@ impl CheckedCrate {
         Self { dir }
     }
 
+    /// Write the stdlib's `gleam_inspect` module into the crate and return
+    /// the line that declares it. Typed codegen gives every custom type an
+    /// `__inspect_` function that prints through it (as `echo` does); the
+    /// CLI copies it with the rest of the stdlib.
+    fn add_inspect(&self) -> &'static str {
+        std::fs::write(
+            self.dir.path().join("src").join("gleam_inspect.rs"),
+            include_str!("../../glust-stdlib/src/gleam_inspect.rs"),
+        )
+        .expect("write gleam_inspect.rs");
+        "#[allow(dead_code)]\nmod gleam_inspect;\n"
+    }
+
     /// Run `cargo check` and return its stderr on failure.
     fn check(&self) -> Result<(), String> {
         let output = std::process::Command::new("cargo")
@@ -95,7 +108,9 @@ fn fixtures_compile() {
         let rust =
             generate_module(&parsed.module).unwrap_or_else(|e| panic!("codegen {}: {e}", path));
 
-        let crate_dir = CheckedCrate::new(&name, &rust, None);
+        let crate_dir = CheckedCrate::new(&name, "", None);
+        let lib = format!("{}{rust}", crate_dir.add_inspect());
+        std::fs::write(crate_dir.dir.path().join("src").join("lib.rs"), lib).expect("write lib.rs");
         if let Err(stderr) = crate_dir.check() {
             panic!(
                 "generated Rust for {} failed `cargo check`:\n--- generated code ---\n{}\n--- cargo stderr ---\n{}",
@@ -140,7 +155,9 @@ fn typed_fixtures_compile() {
         let rust = generate_typed_module(&module)
             .unwrap_or_else(|e| panic!("typed codegen {}: {e}", path));
 
-        let crate_dir = CheckedCrate::new(&name, &rust, None);
+        let crate_dir = CheckedCrate::new(&name, "", None);
+        let lib = format!("{}{rust}", crate_dir.add_inspect());
+        std::fs::write(crate_dir.dir.path().join("src").join("lib.rs"), lib).expect("write lib.rs");
         if let Err(stderr) = crate_dir.check() {
             panic!(
                 "generated Rust for {} failed `cargo check`:\n--- generated code ---\n{}\n--- cargo stderr ---\n{}",
@@ -177,7 +194,7 @@ fn typed_multi_module_package_compiles() {
 
     let crate_dir = CheckedCrate::new("fixtures_pkg", "", None);
     let src = crate_dir.dir.path().join("src");
-    let mut lib = String::new();
+    let mut lib = crate_dir.add_inspect().to_string();
     for (name, rust) in &generated {
         lib.push_str(&format!("mod {name};\n"));
         std::fs::write(src.join(format!("{name}.rs")), rust).expect("write generated module");
