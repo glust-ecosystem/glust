@@ -313,10 +313,13 @@ fn generate_custom_type(out: &mut Emitter, ty: &gleam_core::ast::CustomType<()>)
     let generic = if params.is_empty() {
         String::new()
     } else {
-        format!(
-            "<{}>",
-            params.values().cloned().collect::<Vec<_>>().join(", ")
-        )
+        // In the order of the type's parameters (a `HashMap` has none).
+        let letters = ty
+            .parameters
+            .iter()
+            .filter_map(|(_, name)| params.get(name.as_str()).cloned())
+            .collect::<Vec<_>>();
+        format!("<{}>", letters.join(", "))
     };
 
     // `type User { User(id: Int, name: String) }` → a Rust struct.

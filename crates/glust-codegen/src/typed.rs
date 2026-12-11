@@ -241,13 +241,12 @@ fn generate_custom_type(
             rust
         }
     };
+    // In the order of the type's parameters: uses such as `Three<i64, String,
+    // bool>` give the arguments in that order (a `HashMap` has none).
     let generic = if params.is_empty() {
         String::new()
     } else {
-        format!(
-            "<{}>",
-            params.values().cloned().collect::<Vec<_>>().join(", ")
-        )
+        format!("<{}>", ordered_params(&ty.typed_parameters, &params).join(", "))
     };
 
     // `type User { User(id: Int, name: String) }` → a Rust struct.
@@ -3250,6 +3249,20 @@ fn typed_params(parameters: &[Arc<Type>]) -> HashMap<u64, String> {
     map
 }
 
+/// The Rust letters of a custom type's parameters, in declaration order.
+fn ordered_params(parameters: &[Arc<Type>], params: &HashMap<u64, String>) -> Vec<String> {
+    parameters
+        .iter()
+        .filter_map(|parameter| match parameter.as_ref() {
+            Type::Var { type_ } => match *type_.borrow() {
+                TypeVar::Generic { id } => params.get(&id).cloned(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 /// Allocate a fresh generic letter for a type variable id.
 fn generic_letter(index: usize, map: &mut HashMap<u64, String>, id: u64) {
     const LETTERS: [&str; 7] = ["T", "U", "V", "W", "X", "Y", "Z"];
@@ -3811,6 +3824,19 @@ mod tests {
         assert!(code.contains("fn keep<T: Clone + std::fmt::Debug + PartialEq + 'static>"), "{code}");
         assert!(!code.contains("fn same<"), "{code}");
         assert_eq!(code.matches("__arm").count(), 4, "{code}");
+    }
+
+    #[test]
+    fn type_parameters_keep_their_order() {
+        // A `HashMap` gave the letters in a random order; ten runs make a
+        // lucky pass of the old code all but impossible.
+        for _ in 0..10 {
+            let code = compile(
+                "pub type Three(a, b, c) {\n  Three(first: a, second: b, third: c)\n}\n\npub type Either(l, r) {\n  Left(l)\n  Right(r)\n}\n",
+            );
+            assert!(code.contains("pub struct Three<T, U, V> {"), "{code}");
+            assert!(code.contains("pub enum Either<T, U> {"), "{code}");
+        }
     }
 
     #[test]
