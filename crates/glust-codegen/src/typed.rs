@@ -1656,18 +1656,6 @@ fn case_to_rust(
     // variables bound by list patterns become references that must be
     // dereferenced/cloned on use.
     let borrow_subject = is_list_type(&subject.type_());
-    let mut borrowed = Vec::new();
-    for clause in clauses {
-        if borrow_subject {
-            collect_list_subject_bindings(&clause.pattern[0], &mut borrowed);
-        } else {
-            // Lists nested in the pattern are matched as slices too.
-            collect_list_bindings(&clause.pattern[0], &mut borrowed);
-        }
-    }
-    for name in &borrowed {
-        ctx.borrowed_bindings.borrow_mut().insert(name.clone());
-    }
 
     out.push_line(if borrow_subject {
         format!("match {}.as_slice() {{", match_subject(&subject_code))
@@ -1678,20 +1666,22 @@ fn case_to_rust(
         let _indent = out.indent();
         let mut guarded = false;
         for clause in clauses {
+            let saved = enter_clause(ctx, &[(&clause.pattern[0], borrow_subject)]);
             let mut renderer = PatternRender::new(ctx);
-            let pattern = renderer.render_top(&clause.pattern[0], borrow_subject)?;
-            let guard = case_guard(&clause.guard, &renderer, ctx)?;
+            let arm = (|| {
+                let pattern = renderer.render_top(&clause.pattern[0], borrow_subject)?;
+                let guard = case_guard(&clause.guard, &renderer, ctx)?;
+                let then = renderer.wrap(branch_result(&clause.then, subject.location().start, generics, ctx)?);
+                Ok::<_, anyhow::Error>((pattern, guard, then))
+            })();
+            leave_clause(ctx, saved);
+            let (pattern, guard, then) = arm?;
             guarded |= !guard.is_empty();
-            let then = renderer.wrap(branch_result(&clause.then, subject.location().start, generics, ctx)?);
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
         push_exhaustive_arm(&mut out, guarded);
     }
     out.push_line("}");
-
-    for name in &borrowed {
-        ctx.borrowed_bindings.borrow_mut().remove(name);
-    }
     Ok(out.finish_inline())
 }
 
@@ -1804,29 +1794,18 @@ fn case_multi_to_rust(
 
     // List-typed subjects are borrowed (slice patterns need a reference); the
     // variables bound by their list patterns are tracked as borrowed.
-    let mut borrowed = Vec::new();
     let subject_exprs = subjects
         .iter()
-        .enumerate()
-        .map(|(i, s)| {
+        .map(|s| {
             if is_list_type(&s.type_()) {
-                for clause in clauses {
-                    collect_list_subject_bindings(&clause.pattern[i], &mut borrowed);
-                }
                 Ok(format!("{}.as_slice()", expr_to_rust(s, generics, ctx)?))
             } else {
-                for clause in clauses {
-                    collect_list_bindings(&clause.pattern[i], &mut borrowed);
-                }
                 // Owned like any tuple element: the arms may use the
                 // variable again, as in `case from, to { _, _ -> from != to }`.
                 owned_expr(s, generics, ctx)
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    for name in &borrowed {
-        ctx.borrowed_bindings.borrow_mut().insert(name.clone());
-    }
 
     // Build the tuple subject expression
     let subject = if subject_exprs.len() == 1 {
@@ -1840,33 +1819,84 @@ fn case_multi_to_rust(
         let _indent = out.indent();
         let mut guarded = false;
         for clause in clauses {
-            // Each clause's pattern is a MultiPattern (one pattern per subject)
-            // We need to render it as a tuple pattern
-            let mut renderer = PatternRender::new(ctx);
-            let items = clause
+            // Each clause's pattern is a MultiPattern (one pattern per
+            // subject), rendered as a tuple pattern.
+            let parts = clause
                 .pattern
                 .iter()
                 .zip(subjects)
-                .map(|(p, s)| renderer.render_top(p, is_list_type(&s.type_())))
-                .collect::<Result<Vec<_>>>()?;
-            let pattern = if items.len() == 1 {
-                items[0].clone()
-            } else {
-                format!("({})", items.join(", "))
-            };
-            let guard = case_guard(&clause.guard, &renderer, ctx)?;
+                .map(|(p, s)| (p, is_list_type(&s.type_())))
+                .collect::<Vec<_>>();
+            let saved = enter_clause(ctx, &parts);
+            let mut renderer = PatternRender::new(ctx);
+            let arm = (|| {
+                let items = parts
+                    .iter()
+                    .map(|(p, borrow)| renderer.render_top(p, *borrow))
+                    .collect::<Result<Vec<_>>>()?;
+                let pattern = if items.len() == 1 {
+                    items[0].clone()
+                } else {
+                    format!("({})", items.join(", "))
+                };
+                let guard = case_guard(&clause.guard, &renderer, ctx)?;
+                let then = renderer.wrap(branch_result(&clause.then, subjects[0].location().start, generics, ctx)?);
+                Ok::<_, anyhow::Error>((pattern, guard, then))
+            })();
+            leave_clause(ctx, saved);
+            let (pattern, guard, then) = arm?;
             guarded |= !guard.is_empty();
-            let then = renderer.wrap(branch_result(&clause.then, subjects[0].location().start, generics, ctx)?);
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
         push_exhaustive_arm(&mut out, guarded);
     }
     out.push_line("}");
-
-    for name in &borrowed {
-        ctx.borrowed_bindings.borrow_mut().remove(name);
-    }
     Ok(out.finish_inline())
+}
+
+/// Marks the bindings of one `case` clause before its pattern, guard and body
+/// are rendered. Variables bound inside list patterns are references (slices
+/// are matched by reference), so they are marked borrowed; every other
+/// variable the clause binds is an owned value and shadows any outer borrowed
+/// variable of the same name. Each clause gets its own marks: two clauses may
+/// bind the same name, one inside a list and one outside it. Returns the
+/// previous marks, for `leave_clause`.
+fn enter_clause(ctx: &Context, parts: &[(&Pattern<Arc<Type>>, bool)]) -> Vec<(String, bool)> {
+    let mut borrowed = Vec::new();
+    let mut bound = Vec::new();
+    for (pattern, borrow_subject) in parts {
+        if *borrow_subject {
+            collect_list_subject_bindings(pattern, &mut borrowed);
+        } else {
+            collect_list_bindings(pattern, &mut borrowed);
+        }
+        collect_all_vars(pattern, &mut bound);
+    }
+    let mut set = ctx.borrowed_bindings.borrow_mut();
+    let mut saved: Vec<(String, bool)> = Vec::new();
+    for name in bound.iter().chain(&borrowed) {
+        if saved.iter().any(|(seen, _)| seen == name) {
+            continue;
+        }
+        saved.push((name.clone(), set.contains(name.as_str())));
+        set.remove(name.as_str());
+    }
+    for name in borrowed {
+        set.insert(name);
+    }
+    saved
+}
+
+/// Restores the marks that `enter_clause` changed.
+fn leave_clause(ctx: &Context, saved: Vec<(String, bool)>) {
+    let mut set = ctx.borrowed_bindings.borrow_mut();
+    for (name, was_borrowed) in saved {
+        if was_borrowed {
+            set.insert(name);
+        } else {
+            set.remove(name.as_str());
+        }
+    }
 }
 
 /// Gleam has already proved the `case` exhaustive, but Rust does not count
@@ -1974,7 +2004,7 @@ impl<'a> PatternRender<'a> {
     fn wrap(&self, body: String) -> String {
         self.lifts.iter().rev().fold(body, |body, lift| {
             format!(
-                "match {} {{ {} => {{ {}{body} }}, _ => unreachable!() }}",
+                "match {} {{ {} => {{ {}{body} }}, #[allow(unreachable_patterns)] _ => unreachable!() }}",
                 lift.view, lift.pattern, lift.prelude
             )
         })
@@ -2146,6 +2176,34 @@ impl<'a> PatternRender<'a> {
             Pattern::Assign { name, pattern, .. } if is_list_pattern(pattern) => {
                 self.lift(crate::rust_ident(name), pattern)
             }
+            // `"big" as label`: a string literal is matched by a guard on a
+            // fresh binder, and `label @ binder` would move one `String`
+            // twice. Bind the name alone and put the guard on it.
+            Pattern::Assign { name, pattern, .. }
+                if matches!(pattern.as_ref(), Pattern::String { .. }) =>
+            {
+                let Pattern::String { value, .. } = pattern.as_ref() else {
+                    unreachable!("matched above")
+                };
+                let name = crate::rust_ident(name);
+                self.guards
+                    .push(format!("{name}.as_str() == {}", escape_string(value)));
+                Ok(name)
+            }
+            // `Rect(label: l, ..) as r`: Rust cannot bind `r` by move and
+            // also move `l` out of it, so the inner pattern is checked and
+            // bound on `&r` instead (its variables are references).
+            Pattern::Assign { name, pattern, .. } if assign_is_lifted(pattern) => {
+                let name = crate::rust_ident(name);
+                let slot = self.lifts.len();
+                self.lifts.push(Lift {
+                    view: format!("&{name}"),
+                    pattern: String::new(),
+                    prelude: String::new(),
+                });
+                self.lifts[slot].pattern = self.render(pattern)?;
+                Ok(name)
+            }
             Pattern::Assign { name, pattern, .. } => Ok(format!(
                 "{} @ {}",
                 crate::rust_ident(name),
@@ -2194,35 +2252,32 @@ impl<'a> PatternRender<'a> {
                     bail!("unknown constructor in pattern: {name}");
                 };
 
+                // Render each argument once: rendering has side effects (string
+                // guards, list lifts, binder counters), so a second render would
+                // leave guards that name binders no longer in the pattern.
                 let args = arguments
                     .iter()
                     .map(|arg| self.render(&arg.value))
                     .collect::<Result<Vec<_>>>()?;
 
-                if arguments.iter().any(|arg| arg.label.is_some()) {
-                    let named = arguments
-                        .iter()
-                        .filter(|arg| arg.label.is_some())
-                        .map(|arg| {
-                            let label = arg.label.as_ref().expect("filtered above");
-                            Ok(field_pattern(label, &self.render(&arg.value)?))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    if info.fields.iter().any(|field| field.is_some()) {
-                        Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
-                    } else {
-                        Ok(format!("{}({})", info.path, named.join(", ")))
-                    }
-                } else if args.is_empty() {
+                if args.is_empty() {
                     Ok(info.path)
                 } else if info.fields.iter().any(|field| field.is_some()) {
-                    let named = info
-                        .fields
+                    // The typer puts the arguments in field order; a positional
+                    // argument has no label of its own, so it takes the label of
+                    // the field at its position.
+                    let named = arguments
                         .iter()
                         .zip(args)
-                        .map(|(label, code)| match label {
-                            Some(label) => Ok(field_pattern(label, &code)),
-                            None => bail!("unlabelled field in positional record pattern"),
+                        .enumerate()
+                        .map(|(i, (arg, code))| {
+                            let label = match &arg.label {
+                                Some(label) => label.to_string(),
+                                None => info.fields.get(i).cloned().flatten().ok_or_else(|| {
+                                    anyhow::anyhow!("unlabelled field in record pattern")
+                                })?.to_string(),
+                            };
+                            Ok(field_pattern(&label, &code))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
@@ -2282,9 +2337,24 @@ fn collect_list_bindings(pattern: &Pattern<Arc<Type>>, out: &mut Vec<String>) {
                 collect_list_bindings(&arg.value, out);
             }
         }
+        Pattern::Assign { pattern, .. } if assign_is_lifted(pattern) => {
+            collect_all_vars(pattern, out)
+        }
         Pattern::Assign { pattern, .. } => collect_list_bindings(pattern, out),
         _ => {}
     }
+}
+
+/// Whether the inner pattern of `inner as name` binds variables of its own
+/// (outside a list, which is lifted anyway). Such an `as` pattern is matched
+/// on a borrow of `name`, so those variables are references.
+fn assign_is_lifted(inner: &Pattern<Arc<Type>>) -> bool {
+    if is_list_pattern(inner) || matches!(inner, Pattern::String { .. }) {
+        return false;
+    }
+    let mut vars = Vec::new();
+    collect_all_vars(inner, &mut vars);
+    !vars.is_empty()
 }
 
 /// Collect all variable and assignment names in a pattern subtree.
