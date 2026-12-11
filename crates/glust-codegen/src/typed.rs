@@ -3145,10 +3145,10 @@ impl<'a> PatternRender<'a> {
             format!("{{ {unbox}{body} }}")
         };
         self.lifts.iter().rev().fold(body, |body, lift| {
-            // Below a box, a variable may serve only the guard.
-            let allow = if lift.boxed { "#[allow(unused_variables)] " } else { "" };
+            // A variable may serve only the guard, which `guard_with` has
+            // already checked (`#([a, ..], [b, ..]) if a == b`).
             format!(
-                "match {} {{ {allow}{} => {{ {}{body} }}, #[allow(unreachable_patterns)] _ => unreachable!() }}",
+                "match {} {{ #[allow(unused_variables)] {} => {{ {}{body} }}, #[allow(unreachable_patterns)] _ => unreachable!() }}",
                 lift.view, lift.pattern, lift.prelude
             )
         })
@@ -4397,6 +4397,14 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_used_only_by_a_guard_on_a_list_alternative_is_allowed() {
+        let code = compile(
+            "pub fn same(pair: #(List(Int), List(Int))) -> Bool {\n  case pair {\n    #([], []) -> True\n    #([a, ..], [b, ..]) if a == b -> True\n    _ -> False\n  }\n}\n",
+        );
+        assert!(code.contains("{ #[allow(unused_variables)] [a, ..] => {"), "{code}");
+    }
+
+    #[test]
     fn string_prefix_patterns_strip_the_prefix() {
         let code = compile(
             "pub fn f(s: String) -> String {\n  case s {\n    \"~\" as p <> rest -> p <> rest\n    _ -> s\n  }\n}\n",
@@ -4818,7 +4826,7 @@ mod tests {
         assert!(code.contains("Ok(__l0) if { #[allow(unused_variables)] let __matched = matches!(__l0.as_slice(), [__l1, ..] if matches!(__l1.as_slice(), [x] if *(x) > 0i64)); __matched } =>"), "{code}");
         assert!(
             code.contains(
-                "match __l0.as_slice() { [__l1, ..] => { match __l1.as_slice() { [x] => {"
+                "match __l0.as_slice() { #[allow(unused_variables)] [__l1, ..] => { match __l1.as_slice() { #[allow(unused_variables)] [x] => {"
             ),
             "{code}"
         );
