@@ -731,6 +731,16 @@ fn expr_to_rust(
         TypedExpr::Var {
             name, constructor, ..
         } => {
+            if name.as_str() == "None"
+                && matches!(
+                    constructor.variant,
+                    gleam_core::type_::ValueConstructorVariant::Record { .. }
+                )
+            {
+                if let Some(code) = typed_none(&constructor.type_, generics, ctx) {
+                    return Ok(code);
+                }
+            }
             if ctx.borrowed_bindings.borrow().contains(name.as_str()) {
                 let name = crate::rust_ident(name);
                 if type_is_copy(&constructor.type_) {
@@ -954,11 +964,17 @@ fn expr_to_rust(
         }
         TypedExpr::ModuleSelect {
             module_alias,
+            module_name,
             label,
             type_,
             constructor,
             ..
         } => {
+            if module_name.as_str() == "gleam/option" && label.as_str() == "None" {
+                if let Some(code) = typed_none(type_, generics, ctx) {
+                    return Ok(code);
+                }
+            }
             // An imported record constructor used as a value, e.g. `p.Red`
             // (a bare enum variant), resolves to its full Rust path.
             if let Some(info) = record_info(label, type_, ctx) {
@@ -1283,13 +1299,33 @@ fn match_subject(code: &str) -> String {
     code.to_string()
 }
 
+/// `None` whose element type nothing fixes, as in
+/// `option.to_result(None, "missing")`, leaves Rust nothing to infer, so it
+/// is named, with `()` for the free part: `None::<()>`. `None` with a known
+/// type stays bare.
+fn typed_none(type_: &Type, generics: &HashMap<u64, String>, ctx: &Context) -> Option<String> {
+    let mut known = generics.clone();
+    default_unbound_to_unit(type_, &mut known);
+    if known.len() == generics.len() {
+        return None;
+    }
+    let ty = rust_type_params(type_, &known, &ctx.current_module, ctx).ok()?;
+    let inner = ty.strip_prefix("Option<")?.strip_suffix('>')?;
+    Some(format!("None::<{inner}>"))
+}
+
 fn arg_needs_clone(expr: &TypedExpr, ctx: &Context) -> bool {
     match expr {
         TypedExpr::Var {
             name, constructor, ..
         } => {
-            // A use of a string or function constant is already a fresh value.
+            // A use of a string or function constant, or a constructor such
+            // as `None`, is already a fresh value.
             !is_owned_constant_ref(constructor)
+                && !matches!(
+                    constructor.variant,
+                    gleam_core::type_::ValueConstructorVariant::Record { .. }
+                )
                 && !ctx.borrowed_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
         }
@@ -3147,6 +3183,14 @@ mod tests {
             "pub type Point {\n  Point(x: Int, label: String)\n}\n\npub fn f() -> Int {\n  case Point(1, \"a\") {\n    Point(x, _) -> x\n  }\n}\n",
         );
         assert!(code.contains("match (Point { x: 1i64, label: \"a\".to_string() }) {"), "{code}");
+    }
+
+    #[test]
+    fn constructors_as_arguments_are_not_cloned() {
+        let code = compile(
+            "pub type Tone {\n  Dark\n  Light\n}\n\nfn keep(t: Tone) -> Tone {\n  t\n}\n\npub fn f() -> Tone {\n  keep(Dark)\n}\n",
+        );
+        assert!(code.contains("keep(Tone::Dark)"), "{code}");
     }
 
     #[test]
