@@ -1369,7 +1369,7 @@ fn case_to_rust(
             let pattern = renderer.render_top(&clause.pattern[0], borrow_subject)?;
             let guard = case_guard(&clause.guard, &renderer, ctx)?;
             guarded |= !guard.is_empty();
-            let then = renderer.wrap(expr_to_rust(&clause.then, generics, ctx)?);
+            let then = renderer.wrap(branch_result(&clause.then, subject.location().start, generics, ctx)?);
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
         push_exhaustive_arm(&mut out, guarded);
@@ -1380,6 +1380,29 @@ fn case_to_rust(
         ctx.borrowed_bindings.borrow_mut().remove(name);
     }
     Ok(out.finish_inline())
+}
+
+/// The value of one branch of a `case`. A variable from outside the `case`
+/// (bound before its subject) is cloned, because the code after the `case`
+/// may use it again, as in `let d = case x { _ -> s }` followed by `d <> s`.
+/// Variables bound by the branch's own pattern live only in the branch, so
+/// they are moved.
+fn branch_result(
+    then: &TypedExpr,
+    case_start: u32,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<String> {
+    if let TypedExpr::Var { constructor, .. } = then {
+        if let gleam_core::type_::ValueConstructorVariant::LocalVariable { location, .. } =
+            &constructor.variant
+        {
+            if location.start < case_start {
+                return owned_expr(then, generics, ctx);
+            }
+        }
+    }
+    expr_to_rust(then, generics, ctx)
 }
 
 /// A clause's `if` guard joined with the checks its pattern needs (string
@@ -1427,8 +1450,9 @@ fn try_bool_case(
         _ => return Ok(None),
     };
 
-    let then = expr_to_rust(&clauses[0].then, generics, ctx)?;
-    let otherwise = expr_to_rust(&clauses[1].then, generics, ctx)?;
+    let start = subject.location().start;
+    let then = branch_result(&clauses[0].then, start, generics, ctx)?;
+    let otherwise = branch_result(&clauses[1].then, start, generics, ctx)?;
 
     let mut out = Emitter::new();
     out.push_line(format!("if {condition} {{"));
@@ -1502,7 +1526,7 @@ fn case_multi_to_rust(
             };
             let guard = case_guard(&clause.guard, &renderer, ctx)?;
             guarded |= !guard.is_empty();
-            let then = renderer.wrap(expr_to_rust(&clause.then, generics, ctx)?);
+            let then = renderer.wrap(branch_result(&clause.then, subjects[0].location().start, generics, ctx)?);
             out.push_line(format!("{pattern}{guard} => {then},"));
         }
         push_exhaustive_arm(&mut out, guarded);
@@ -2712,6 +2736,17 @@ mod tests {
             code,
             "pub fn identity<T: Clone + std::fmt::Debug + PartialEq>(x: T) -> T {\n    x\n}\n\n"
         );
+    }
+
+    #[test]
+    fn outer_variables_returned_by_a_branch_are_cloned() {
+        let code = compile(
+            "pub fn f(s: String, short: Bool) -> String {\n  let c = case short {\n    True -> \"x\"\n    False -> s\n  }\n  c <> s\n}\n\npub fn g(r: Result(String, Nil), s: String) -> String {\n  let c = case r {\n    Ok(v) -> v\n    Error(_) -> s\n  }\n  c <> s\n}\n",
+        );
+        assert!(code.contains("} else {\n        s.clone()"), "{code}");
+        assert!(code.contains("Err(_) => s.clone(),"), "{code}");
+        // A variable bound by the branch's own pattern is still moved.
+        assert!(code.contains("Ok(v) => v,"), "{code}");
     }
 
     #[test]
