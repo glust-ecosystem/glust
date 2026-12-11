@@ -62,7 +62,28 @@ enum FfiCommands {
     },
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            // A parse or type error is the user's mistake, not a crash in
+            // Glust: print the message and its causes, never a Rust
+            // backtrace (returning the error from `main` prints one when
+            // RUST_BACKTRACE is set).
+            eprintln!("Error: {err}");
+            let causes: Vec<String> = err.chain().skip(1).map(|c| c.to_string()).collect();
+            if !causes.is_empty() {
+                eprintln!("\nCaused by:");
+                for (i, cause) in causes.iter().enumerate() {
+                    eprintln!("    {i}: {cause}");
+                }
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_target(false)
@@ -531,10 +552,6 @@ fn transpile_package(
             Ok((rust, Some(modules)))
         }
         Err(infer_error) => {
-            info!(
-                "type analysis unavailable ({}); using untyped Milestone 1 codegen",
-                infer_error.to_string()
-            );
             let rust = sources
                 .iter()
                 .map(|(path, root)| {
@@ -549,8 +566,20 @@ fn transpile_package(
             // When the fallback fails too, the type error is the one to show:
             // the fallback's message (often a missing annotation) is about
             // something else, so it comes last, as a note.
+            // A syntax error stops both in the same way: show it once.
             match rust {
-                Ok(rust) => Ok((rust, None)),
+                Ok(rust) => {
+                    info!(
+                        "type analysis unavailable ({}); used untyped Milestone 1 codegen",
+                        infer_error.to_string()
+                    );
+                    Ok((rust, None))
+                }
+                Err(fallback_error)
+                    if format!("{fallback_error:#}").contains(&infer_error.to_string()) =>
+                {
+                    Err(infer_error)
+                }
                 Err(fallback_error) => Err(anyhow::anyhow!(
                     "{infer_error:#}\n\n\
                      (the untyped fallback could not build it either: {fallback_error:#})"

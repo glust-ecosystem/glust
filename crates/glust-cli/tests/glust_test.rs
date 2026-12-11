@@ -151,3 +151,31 @@ fn a_type_error_is_shown_before_the_fallback_error() {
     let fallback = stderr.find("untyped fallback").expect(&stderr);
     assert!(duplicate < fallback, "{stderr}");
 }
+
+/// A syntax error is the same for type analysis and the untyped fallback,
+/// so it is shown once, with its place in the file, and never with a Rust
+/// backtrace: it is the user's mistake, not a crash in Glust.
+#[test]
+fn a_syntax_error_is_shown_once_without_a_backtrace() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/broken.gleam"),
+        "fn big(n: Int) -> Bool { n > 3 }\n\npub fn main() {\n  case 5 {\n    n if big(n) -> 1\n    _ -> 0\n  }\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("broken.gleam:5:10"), "{stderr}");
+    assert!(stderr.contains("Functions cannot be called in clause guards"), "{stderr}");
+    assert_eq!(stderr.matches("Unsupported expression").count(), 1, "{stderr}");
+    assert!(!stderr.contains("Stack backtrace"), "{stderr}");
+    assert!(!stderr.contains("untyped fallback"), "{stderr}");
+}
