@@ -126,8 +126,28 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// When type analysis fails and the untyped fallback fails as well, the
-/// type error is the headline. The fallback's complaint (here, a constant
+/// A program Gleam rejects must not build. The untyped fallback used to
+/// take over after a type error, built this program (it ignores labels)
+/// and left Gleam's error in a log line.
+#[test]
+fn a_type_error_stops_the_build() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/broken.gleam"),
+        "fn half(of n: Int) -> Int {\n  n / 2\n}\n\npub fn main() -> Int {\n  half(off: 10)\n}\n",
+    )
+    .unwrap();
+    let output = glust(&["build", "--path"], &project, &work);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("Unknown label"), "{stderr}");
+    assert!(!stderr.contains("untyped"), "{stderr}");
+    assert!(!stderr.contains("build succeeded"), "{stderr}");
+}
+
+/// When the untyped fallback is asked for and fails as well, the type
+/// error is the headline. The fallback's complaint (here, a constant
 /// without an annotation) is unrelated and used to come first.
 #[test]
 fn a_type_error_is_shown_before_the_fallback_error() {
@@ -138,7 +158,13 @@ fn a_type_error_is_shown_before_the_fallback_error() {
         "const names = [\"a\"]\n\nfn twice() { 1 }\n\nfn twice() { 2 }\n\npub fn main() { twice() }\n",
     )
     .unwrap();
-    let output = glust(&["build", "--path"], &project, &work);
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_UNTYPED_FALLBACK", "1")
+        .output()
+        .expect("run glust");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     let headline = stderr

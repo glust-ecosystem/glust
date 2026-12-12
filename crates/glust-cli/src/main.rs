@@ -525,8 +525,11 @@ fn ffi_resolve(root: &Path, dry_run: bool) -> Result<()> {
 ///
 /// Milestone 2 uses the type-checked pipeline (`infer_package` + typed
 /// codegen), resolving imports across modules and against Glust's hand-written
-/// stdlib. When type analysis fails — e.g. features with no stdlib bridge yet —
-/// fall back to the untyped Milestone 1 pipeline, one module at a time.
+/// stdlib. When type analysis fails, the build fails with Gleam's error, as
+/// `gleam build` does. The untyped Milestone 1 pipeline is still there, one
+/// module at a time, but only when `GLUST_UNTYPED_FALLBACK=1` asks for it:
+/// it does not type-check, so it built programs Gleam rejects (an unknown
+/// label, for one) and hid the real error in a log line.
 fn transpile_package(
     sources: &[(Utf8PathBuf, Utf8PathBuf)],
     external_routing: &std::collections::HashMap<String, String>,
@@ -554,6 +557,9 @@ fn transpile_package(
             )
             .map_err(|err| at_source_line(err, sources))?;
             Ok((rust, Some(modules)))
+        }
+        Err(infer_error) if std::env::var("GLUST_UNTYPED_FALLBACK").as_deref() != Ok("1") => {
+            Err(infer_error)
         }
         Err(infer_error) => {
             let rust = sources
