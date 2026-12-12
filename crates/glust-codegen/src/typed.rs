@@ -518,7 +518,13 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
                 "<{}>",
                 generic_names
                     .iter()
-                    .map(|g| format!("{g}: Clone + std::fmt::Debug + PartialEq{lifetime}"))
+                    .map(|g| {
+                        format!(
+                            "{g}: {} + std::fmt::Debug + {}{lifetime}",
+                            std_trait("Clone", &ctx.current_module, ctx),
+                            std_trait("PartialEq", &ctx.current_module, ctx)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -642,9 +648,13 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     out.push_line(format!(
         "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
         args.iter()
-            .map(|(n, t)| match t.strip_prefix("impl Clone + Fn") {
+            .map(|(n, t)| match t.strip_prefix(&fn_parameter_head(&ctx.current_module, ctx)) {
                 // A function argument may end up in an `Rc<dyn Fn>` too.
-                Some(rest) if with_static => format!("{n}: impl Clone + 'static + Fn{rest}"),
+                Some(rest) if with_static => format!(
+                    "{n}: impl {} + 'static + {}{rest}",
+                    std_trait("Clone", &ctx.current_module, ctx),
+                    std_trait("Fn", &ctx.current_module, ctx)
+                ),
                 _ => format!("{n}: {t}"),
             })
             .collect::<Vec<_>>()
@@ -1306,7 +1316,7 @@ fn expr_code(
                 Some(returned) => {
                     ctx.uses_dyn_fn.set(true);
                     let rendered = rust_type(&returned, generics, false, &ctx.current_module, ctx)?;
-                    Some(boxed_function(&rendered))
+                    Some(boxed_function(&rendered, &ctx.current_module, ctx))
                 }
                 None => None,
             };
@@ -1958,7 +1968,11 @@ fn boxing_function_value(
         })
         .collect::<Result<Vec<_>>>()?;
     let names = (0..arguments.len()).map(|i| format!("__a{i}")).collect::<Vec<_>>();
-    let ret = boxed_function(&rust_type(&returned, generics, false, &ctx.current_module, ctx)?);
+    let ret = boxed_function(
+        &rust_type(&returned, generics, false, &ctx.current_module, ctx)?,
+        &ctx.current_module,
+        ctx,
+    );
     ctx.uses_dyn_fn.set(true);
     Ok(Some(format!(
         "move |{}| -> {ret} {{ std::rc::Rc::new({path}({})) }}",
@@ -2185,7 +2199,10 @@ fn generate_inspect_function(
     };
     let mut arguments = vec![format!("__v: &{}{generic}", ty.name)];
     for letter in &letters {
-        arguments.push(format!("__i_{letter}: &dyn Fn(&{letter}) -> String"));
+        arguments.push(format!(
+            "__i_{letter}: &dyn {}(&{letter}) -> String",
+            std_trait("Fn", &ctx.current_module, ctx)
+        ));
     }
     let publicity = rust_visibility(ty.publicity);
     out.push_line("#[allow(non_snake_case, dead_code, unused_variables)]");
@@ -2952,7 +2969,11 @@ fn fn_case(code: &str, type_: &Type, generics: &mut HashMap<u64, String>, ctx: &
         .map(|a| rust_type(a, generics, false, &ctx.current_module, ctx))
         .collect::<Result<Vec<_>>>()?;
     // The whole type, so a returned function is boxed in it as well.
-    let boxed = boxed_function(&rust_type(type_, generics, false, &ctx.current_module, ctx)?);
+    let boxed = boxed_function(
+        &rust_type(type_, generics, false, &ctx.current_module, ctx)?,
+        &ctx.current_module,
+        ctx,
+    );
     ctx.uses_dyn_fn.set(true);
     let names = (0..args.len()).map(|i| format!("__a{i}")).collect::<Vec<_>>();
     let params = names
@@ -4282,9 +4303,9 @@ fn resolved_type(ty: &Arc<Type>) -> Arc<Type> {
 
 /// `fn(A) -> R` (as `rust_type` renders a function type that is not a
 /// parameter) as `std::rc::Rc<dyn Fn(A) -> R>`.
-fn boxed_function(rendered: &str) -> String {
+fn boxed_function(rendered: &str, current_module: &str, ctx: &Context) -> String {
     let signature = rendered.strip_prefix("fn").unwrap_or(rendered);
-    format!("std::rc::Rc<dyn Fn{signature}>")
+    format!("std::rc::Rc<dyn {}{signature}>", std_trait("Fn", current_module, ctx))
 }
 
 fn rust_type(
@@ -4368,13 +4389,17 @@ fn rust_type(
             // no `impl Fn` in the return of an `impl Fn` (E0562). Closures
             // of this type wrap their result in `Rc::new` (`TypedExpr::Fn`).
             let ret = if returned_function(ty).is_some() {
-                boxed_function(&ret)
+                boxed_function(&ret, current_module, ctx)
             } else {
                 ret
             };
             // `Clone` lets a closure that captures this function be cloned
             // in turn (closures clone their captures, see `TypedExpr::Fn`).
-            let head = if as_param { "impl Clone + Fn" } else { "fn" };
+            let head = if as_param {
+                fn_parameter_head(current_module, ctx)
+            } else {
+                "fn".to_string()
+            };
             Ok(format!("{head}({}) -> {ret}", args.join(", ")))
         }
         Type::Var { type_ } => match &*type_.borrow() {
@@ -4438,6 +4463,35 @@ fn default_unbound_to_unit(ty: &Type, generics: &mut HashMap<u64, String>) {
 /// (`Vec`, `Option`, `Result`, `String`). A module that defines a type of
 /// the same name (`pub type Vec { Vec(x: Float, y: Float) }`) hides the
 /// standard one in Rust, so there the full path is used.
+/// The Rust name for one of the standard traits Glust writes in bounds
+/// (`Clone`, `PartialEq`, `Fn`). As with `std_type`, a module that defines
+/// a type of the same name (`pub type Clone { Clone(of: String) }`) hides
+/// the trait, so there the full path is used.
+fn std_trait(name: &'static str, current_module: &str, ctx: &Context) -> &'static str {
+    let defined_here = ctx
+        .interfaces
+        .get(current_module)
+        .is_some_and(|interface| interface.types.contains_key(name));
+    if !defined_here {
+        return name;
+    }
+    match name {
+        "Clone" => "std::clone::Clone",
+        "PartialEq" => "std::cmp::PartialEq",
+        "Fn" => "std::ops::Fn",
+        other => other,
+    }
+}
+
+/// How a function-typed parameter starts: `impl Clone + Fn`.
+fn fn_parameter_head(current_module: &str, ctx: &Context) -> String {
+    format!(
+        "impl {} + {}",
+        std_trait("Clone", current_module, ctx),
+        std_trait("Fn", current_module, ctx)
+    )
+}
+
 fn std_type(name: &'static str, current_module: &str, ctx: &Context) -> &'static str {
     let defined_here = ctx
         .interfaces
@@ -5353,6 +5407,16 @@ mod tests {
         assert!(code.contains("const CONST_BOTH: i64 = CONST_LIMIT;"), "{code}");
         assert!(code.contains("fn shadow(text: String, limit: i64)"), "{code}");
         assert!(code.contains("shadow(CONST_TEXT.to_string(), CONST_LIMIT)"), "{code}");
+    }
+
+    #[test]
+    fn a_user_type_named_like_a_trait_does_not_hide_it() {
+        let code = compile(
+            "pub type Clone {\n  Clone(of: String)\n}\n\npub type Fn {\n  Fn(arity: Int)\n}\n\npub fn first(xs: List(a), default: a) -> a {\n  case xs {\n    [x, ..] -> x\n    [] -> default\n  }\n}\n\npub fn apply(f: fn(Int) -> Int, x: Int) -> Int {\n  f(x)\n}\n",
+        );
+        assert!(code.contains("pub struct Clone {"), "{code}");
+        assert!(code.contains("T: std::clone::Clone + std::fmt::Debug + PartialEq"), "{code}");
+        assert!(code.contains("f: impl std::clone::Clone + std::ops::Fn(i64) -> i64"), "{code}");
     }
 
     #[test]
