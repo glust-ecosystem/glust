@@ -40,7 +40,15 @@ pub fn trim_end(string: String) -> String {
     string.trim_end().to_string()
 }
 
+/// An empty pattern leaves the string as it is: Gleam on Erlang calls
+/// `string:replace`, which splits on the pattern, and Erlang's
+/// `string:split` returns the whole string for an empty pattern (the same
+/// reason `split_once` gives `Error` for one). Rust's `str::replace` would
+/// put the replacement between every character.
 pub fn replace(string: String, pattern: String, replacement: String) -> String {
+    if pattern.is_empty() {
+        return string;
+    }
     string.replace(&pattern, &replacement)
 }
 
@@ -200,6 +208,12 @@ pub fn crop(string: String, substring: String) -> String {
 
 #[cfg(test)]
 mod added_tests {
+    #[test]
+    fn replace_with_an_empty_pattern_changes_nothing() {
+        assert_eq!(super::replace("abc".into(), "".into(), "-".into()), "abc");
+        assert_eq!(super::replace("aaa".into(), "a".into(), "bb".into()), "bbbbbb");
+    }
+
     use super::*;
 
     #[test]

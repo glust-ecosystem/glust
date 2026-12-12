@@ -219,7 +219,7 @@ pub fn split(tree: StringTree, pattern: String) -> Vec<StringTree> {
 }
 
 pub fn replace(tree: StringTree, pattern: String, substitute: String) -> StringTree {
-    from_string(tree.to_string().replace(&pattern, &substitute))
+    from_string(crate::gleam_string::replace(tree.to_string(), pattern, substitute))
 }
 
 /// Gleam's `string_tree.is_equal`: compares the text, not the shape.
@@ -230,6 +230,12 @@ pub fn is_equal(a: StringTree, b: StringTree) -> bool {
 #[cfg(test)]
 mod tree_text_tests {
     use super::*;
+
+    #[test]
+    fn replace_with_an_empty_pattern_changes_nothing() {
+        let tree = replace(from_string("abc".into()), "".into(), "-".into());
+        assert_eq!(tree.to_string(), "abc");
+    }
 
     #[test]
     fn tree_text_helpers() {
