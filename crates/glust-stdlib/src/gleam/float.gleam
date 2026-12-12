@@ -12,8 +12,10 @@ pub fn multiply(a: Float, b: Float) -> Float {
   a *. b
 }
 
-pub fn divide(a: Float, b: Float) -> Float {
-  a /. b
+/// As in Gleam's stdlib: an error when dividing by zero (the `/.`
+/// operator gives `0.0` there instead).
+pub fn divide(a: Float, by b: Float) -> Result(Float, Nil) {
+  todo
 }
 
 pub fn to_string(x: Float) -> String {
@@ -88,5 +90,29 @@ pub fn modulo(dividend: Float, by divisor: Float) -> Result(Float, Nil) {
 }
 
 pub fn loosely_equals(a: Float, with b: Float, tolerating tolerance: Float) -> Bool {
+  todo
+}
+
+/// Rounds to `precision` decimal places; a negative precision rounds to
+/// tens, hundreds and so on.
+pub fn to_precision(x: Float, precision: Int) -> Float {
+  todo
+}
+
+/// The natural logarithm; an error for zero or a negative number.
+pub fn logarithm(x: Float) -> Result(Float, Nil) {
+  todo
+}
+
+pub fn exponential(x: Float) -> Float {
+  todo
+}
+
+/// `Eq` when the two are within the tolerance, otherwise as `compare`.
+pub fn loosely_compare(
+  a: Float,
+  with b: Float,
+  tolerating tolerance: Float,
+) -> Order {
   todo
 }

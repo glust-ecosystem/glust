@@ -296,3 +296,58 @@ mod added_tests {
         assert_eq!(undigits(vec![1, 2], 2), Err(()));
     }
 }
+
+pub fn bitwise_and(x: i64, y: i64) -> i64 {
+    x & y
+}
+
+pub fn bitwise_or(x: i64, y: i64) -> i64 {
+    x | y
+}
+
+pub fn bitwise_exclusive_or(x: i64, y: i64) -> i64 {
+    x ^ y
+}
+
+pub fn bitwise_not(x: i64) -> i64 {
+    !x
+}
+
+/// Erlang's `bsl`: a negative shift goes right. Bits shifted past 64 are
+/// lost, as Glust's `Int` is 64 bits (Erlang's grows).
+pub fn bitwise_shift_left(x: i64, y: i64) -> i64 {
+    if y < 0 {
+        bitwise_shift_right(x, y.saturating_neg())
+    } else if y >= 64 {
+        0
+    } else {
+        x << y
+    }
+}
+
+/// Erlang's `bsr`: an arithmetic shift, so a negative number stays negative.
+pub fn bitwise_shift_right(x: i64, y: i64) -> i64 {
+    if y < 0 {
+        bitwise_shift_left(x, y.saturating_neg())
+    } else {
+        x >> y.min(63)
+    }
+}
+
+#[cfg(test)]
+mod patch_0075_tests {
+    use super::*;
+
+    #[test]
+    fn bitwise_functions_match_erlang() {
+        assert_eq!(bitwise_and(12, 10), 8);
+        assert_eq!(bitwise_or(12, 10), 14);
+        assert_eq!(bitwise_exclusive_or(12, 10), 6);
+        assert_eq!(bitwise_not(0), -1);
+        assert_eq!(bitwise_shift_left(1, 4), 16);
+        assert_eq!(bitwise_shift_left(16, -2), 4);
+        assert_eq!(bitwise_shift_right(-16, 2), -4);
+        assert_eq!(bitwise_shift_right(-1, 100), -1);
+        assert_eq!(bitwise_shift_right(5, 100), 0);
+    }
+}

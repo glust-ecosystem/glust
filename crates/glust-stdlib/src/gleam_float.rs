@@ -12,8 +12,9 @@ pub fn multiply(a: f64, b: f64) -> f64 {
     a * b
 }
 
-pub fn divide(a: f64, b: f64) -> f64 {
-    a / b
+/// An error when dividing by zero, as Gleam's `float.divide`.
+pub fn divide(a: f64, b: f64) -> Result<f64, ()> {
+    if b == 0.0 { Err(()) } else { Ok(a / b) }
 }
 
 /// As in Gleam, a whole number keeps its `.0` (`1.0`, not `1`). Rust's
@@ -170,5 +171,52 @@ mod added_tests {
         assert_eq!(modulo(1.0, 0.0), Err(()));
         assert!(loosely_equals(0.1 + 0.2, 0.3, 0.0001));
         assert!(matches!(compare(1.0, 2.0), crate::gleam_order::Order::Lt));
+    }
+}
+
+/// As Gleam's `float.to_precision`: round `x * 10^precision` to a whole
+/// number, then scale back, so `to_precision(3.14159, 2)` is `3.14`.
+pub fn to_precision(x: f64, precision: i64) -> f64 {
+    if precision <= 0 {
+        let factor = 10f64.powf((-precision) as f64);
+        round(x / factor) as f64 * factor
+    } else {
+        let factor = 10f64.powf(precision as f64);
+        round(x * factor) as f64 / factor
+    }
+}
+
+pub fn logarithm(x: f64) -> Result<f64, ()> {
+    if x <= 0.0 { Err(()) } else { Ok(x.ln()) }
+}
+
+pub fn exponential(x: f64) -> f64 {
+    x.exp()
+}
+
+pub fn loosely_compare(a: f64, b: f64, tolerance: f64) -> crate::gleam_order::Order {
+    if loosely_equals(a, b, tolerance) {
+        crate::gleam_order::Order::Eq
+    } else {
+        compare(a, b)
+    }
+}
+
+#[cfg(test)]
+mod patch_0075_tests {
+    use super::*;
+
+    #[test]
+    fn divide_and_the_math_helpers_match_gleam() {
+        assert_eq!(divide(3.0, 2.0), Ok(1.5));
+        assert_eq!(divide(1.0, 0.0), Err(()));
+        assert_eq!(to_precision(3.14159, 2), 3.14);
+        assert_eq!(to_precision(1234.5, -2), 1200.0);
+        assert_eq!(to_precision(2.5, 0), 3.0);
+        assert_eq!(logarithm(1.0), Ok(0.0));
+        assert_eq!(logarithm(0.0), Err(()));
+        assert_eq!(exponential(0.0), 1.0);
+        assert!(matches!(loosely_compare(1.0, 1.05, 0.1), crate::gleam_order::Order::Eq));
+        assert!(matches!(loosely_compare(1.0, 2.0, 0.1), crate::gleam_order::Order::Lt));
     }
 }

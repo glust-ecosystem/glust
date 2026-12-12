@@ -134,3 +134,27 @@ pub fn digits(number: Int, base: Int) -> Result(List(Int), Nil) {
 pub fn undigits(numbers: List(Int), base: Int) -> Result(Int, Nil) {
   todo
 }
+
+pub fn bitwise_and(x: Int, y: Int) -> Int {
+  todo
+}
+
+pub fn bitwise_or(x: Int, y: Int) -> Int {
+  todo
+}
+
+pub fn bitwise_exclusive_or(x: Int, y: Int) -> Int {
+  todo
+}
+
+pub fn bitwise_not(x: Int) -> Int {
+  todo
+}
+
+pub fn bitwise_shift_left(x: Int, y: Int) -> Int {
+  todo
+}
+
+pub fn bitwise_shift_right(x: Int, y: Int) -> Int {
+  todo
+}
