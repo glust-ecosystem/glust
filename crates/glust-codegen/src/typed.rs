@@ -171,7 +171,7 @@ fn generate_typed_module_inner(
     // to the argument.
     if ctx.uses_unbox.get() {
         out.push_line("#[allow(dead_code)]");
-        out.push_line("fn __unbox<T>(boxed: &Box<T>) -> &T {");
+        out.push_line("fn __unbox<T>(boxed: &std::boxed::Box<T>) -> &T {");
         out.push_line_indented("boxed".to_string());
         out.push_line("}");
     }
@@ -240,7 +240,7 @@ fn generate_custom_type(
     let boxed = |constructor: &gleam_core::ast::RecordConstructor<Arc<Type>>, index: usize, rust: String| {
         let boxing = constructor_boxing(current_module, &ty.name, &constructor.name, ctx);
         if boxing.get(index).copied().unwrap_or(false) {
-            format!("Box<{rust}>")
+            format!("std::boxed::Box<{rust}>")
         } else {
             rust
         }
@@ -2564,7 +2564,7 @@ fn record_call_to_rust(
     let field_value = |i: usize, arg: &CallArg<TypedExpr>, generics: &mut HashMap<u64, String>| {
         let code = render_arg(arg, generics, ctx)?;
         Ok::<_, anyhow::Error>(if info.is_boxed(i) {
-            format!("Box::new({code})")
+            format!("std::boxed::Box::new({code})")
         } else {
             code
         })
@@ -3865,7 +3865,7 @@ fn constant_to_rust_as(
                 .enumerate()
                 .map(|(i, arg)| {
                     let code = constant_to_rust(&arg.value, ctx)?;
-                    Ok(if info.is_boxed(i) { format!("Box::new({code})") } else { code })
+                    Ok(if info.is_boxed(i) { format!("std::boxed::Box::new({code})") } else { code })
                 })
                 .collect::<Result<Vec<_>>>()?;
             if info.fields.iter().all(Option::is_none) {
@@ -4149,12 +4149,17 @@ fn rust_type(
             let base = match (name.as_str(), module.as_str()) {
                 ("Int", "gleam") => "i64",
                 ("Float", "gleam") => "f64",
-                ("String", "gleam") => "String",
+                ("String", "gleam") => std_type("String", current_module, ctx),
                 ("Bool", "gleam") => "bool",
                 ("Nil", "gleam") => "()",
-                ("List", "gleam") => "Vec",
-                ("Result", "gleam") => "Result",
-                ("Option", "gleam") | ("Option", "gleam/option") => "Option",
+                ("List", "gleam") => std_type("Vec", current_module, ctx),
+                ("Result", "gleam") => std_type("Result", current_module, ctx),
+                ("Option", "gleam") | ("Option", "gleam/option") => {
+                    std_type("Option", current_module, ctx)
+                }
+                ("BitArray", "gleam") if std_type("Vec", current_module, ctx) != "Vec" => {
+                    "std::vec::Vec<u8>"
+                }
                 ("BitArray", "gleam") => "Vec<u8>",
                 // On Erlang a codepoint is a plain integer.
                 ("UtfCodepoint", "gleam") => "u32",
@@ -4267,6 +4272,27 @@ fn default_unbound_to_unit(ty: &Type, generics: &mut HashMap<u64, String>) {
     }
 }
 
+/// The Rust name for one of the standard types Glust maps Gleam's to
+/// (`Vec`, `Option`, `Result`, `String`). A module that defines a type of
+/// the same name (`pub type Vec { Vec(x: Float, y: Float) }`) hides the
+/// standard one in Rust, so there the full path is used.
+fn std_type(name: &'static str, current_module: &str, ctx: &Context) -> &'static str {
+    let defined_here = ctx
+        .interfaces
+        .get(current_module)
+        .is_some_and(|interface| interface.types.contains_key(name));
+    if !defined_here {
+        return name;
+    }
+    match name {
+        "Vec" => "std::vec::Vec",
+        "Option" => "std::option::Option",
+        "Result" => "std::result::Result",
+        "String" => "std::string::String",
+        other => other,
+    }
+}
+
 fn rust_type_params(
     ty: &Type,
     generics: &HashMap<u64, String>,
@@ -4288,12 +4314,17 @@ fn rust_type_params(
             let base = match (name.as_str(), module.as_str()) {
                 ("Int", "gleam") => "i64",
                 ("Float", "gleam") => "f64",
-                ("String", "gleam") => "String",
+                ("String", "gleam") => std_type("String", current_module, ctx),
                 ("Bool", "gleam") => "bool",
                 ("Nil", "gleam") => "()",
-                ("List", "gleam") => "Vec",
-                ("Result", "gleam") => "Result",
-                ("Option", "gleam") | ("Option", "gleam/option") => "Option",
+                ("List", "gleam") => std_type("Vec", current_module, ctx),
+                ("Result", "gleam") => std_type("Result", current_module, ctx),
+                ("Option", "gleam") | ("Option", "gleam/option") => {
+                    std_type("Option", current_module, ctx)
+                }
+                ("BitArray", "gleam") if std_type("Vec", current_module, ctx) != "Vec" => {
+                    "std::vec::Vec<u8>"
+                }
                 ("BitArray", "gleam") => "Vec<u8>",
                 // On Erlang a codepoint is a plain integer.
                 ("UtfCodepoint", "gleam") => "u32",
@@ -4673,16 +4704,16 @@ mod tests {
             "pub type Tree {\n  Leaf\n  Node(left: Tree, value: Int, right: List(Tree))\n}\n\npub type Chain {\n  Chain(head: Int, next: Result(Chain, Nil))\n}\n\npub fn grow(t: Tree) -> Tree {\n  Node(t, 1, [])\n}\n\npub fn left(t: Tree) -> Int {\n  case t {\n    Node(Node(_, v, _), _, _) -> v\n    Node(l, _, _) if l == Leaf -> 0\n    _ -> 1\n  }\n}\n\npub fn next(c: Chain) -> Result(Chain, Nil) {\n  c.next\n}\n",
         );
         // A field that leads back to its type is boxed; a list is not.
-        assert!(code.contains("Node { left: Box<Tree>, value: i64, right: Vec<Tree> }"), "{code}");
-        assert!(code.contains("next: Box<Result<Chain, ()>>"), "{code}");
-        assert!(code.contains("left: Box::new(t"), "{code}");
+        assert!(code.contains("Node { left: std::boxed::Box<Tree>, value: i64, right: Vec<Tree> }"), "{code}");
+        assert!(code.contains("next: std::boxed::Box<Result<Chain, ()>>"), "{code}");
+        assert!(code.contains("left: std::boxed::Box::new(t"), "{code}");
         // A nested pattern below a box is lifted; a variable is unboxed.
         assert!(code.contains("matches!(__unbox(&__bx0), Tree::Node"), "{code}");
         assert!(code.contains("match *__bx0 {"), "{code}");
         assert!(code.contains("__unbox(&l).clone() == Tree::Leaf"), "{code}");
         assert!(code.contains("let l = *l;"), "{code}");
         assert!(code.contains("(*c.next)"), "{code}");
-        assert!(code.contains("fn __unbox<T>(boxed: &Box<T>) -> &T"), "{code}");
+        assert!(code.contains("fn __unbox<T>(boxed: &std::boxed::Box<T>) -> &T"), "{code}");
     }
 
     #[test]
@@ -5062,6 +5093,25 @@ mod tests {
     }
 
     #[test]
+    fn a_user_type_named_box_does_not_hide_rusts_box() {
+        let code = compile(
+            "pub type Box(a) {\n  Box(value: a)\n}\n\npub type Tree {\n  Leaf\n  Node(left: Tree, value: Box(Int), right: Tree)\n}\n\npub fn grow(t: Tree) -> Tree {\n  Node(t, Box(1), Leaf)\n}\n",
+        );
+        assert!(code.contains("pub struct Box<T>"), "{code}");
+        assert!(code.contains("left: std::boxed::Box<Tree>, value: Box<i64>"), "{code}");
+        assert!(code.contains("left: std::boxed::Box::new(t"), "{code}");
+    }
+
+    #[test]
+    fn a_user_type_named_vec_does_not_hide_rusts_vec() {
+        let code = compile(
+            "pub type Vec {\n  Vec(x: Float, y: Float)\n}\n\npub fn first_x(ps: List(Vec)) -> Float {\n  case ps {\n    [Vec(x, _), ..] -> x\n    [] -> 0.0\n  }\n}\n",
+        );
+        assert!(code.contains("pub struct Vec {"), "{code}");
+        assert!(code.contains("pub fn first_x(ps: std::vec::Vec<Vec>) -> f64"), "{code}");
+    }
+
+    #[test]
     fn list_tail_pattern_is_a_slice_binding() {
         let code = compile(
             "pub fn sum(xs: List(Int)) -> Int {\n  case xs {\n    [] -> 0\n    [x, ..rest] -> x + sum(rest)\n  }\n}\n",
@@ -5222,7 +5272,7 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
             .collect::<Vec<_>>();
         return format!("vec![{}]", items.join(", "));
     }
-    let mut out = String::from("{ let mut __bits: Vec<u8> = Vec::new(); ");
+    let mut out = String::from("{ let mut __bits: std::vec::Vec<u8> = std::vec::Vec::new(); ");
     for (value, kind) in parts {
         match kind {
             BitSegment::Byte => out.push_str(&format!("__bits.push(({value}) as u8); ")),
@@ -5337,7 +5387,7 @@ fn constructor_value(info: &RecordInfo) -> String {
     let params = (0..info.fields.len()).map(|i| format!("__c{i}")).collect::<Vec<_>>();
     let value = |i: usize| {
         if info.is_boxed(i) {
-            format!("Box::new(__c{i})")
+            format!("std::boxed::Box::new(__c{i})")
         } else {
             format!("__c{i}")
         }
