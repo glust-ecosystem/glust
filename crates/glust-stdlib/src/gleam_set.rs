@@ -56,7 +56,8 @@ pub fn map<K: PartialEq + Clone, U: PartialEq + Clone>(
     set: Vec<K>,
     fun: impl Fn(K) -> U,
 ) -> Vec<U> {
-    set.into_iter().map(fun).collect()
+    // Two members can map to the same value; a set keeps it once.
+    from_list(set.into_iter().map(fun).collect())
 }
 
 pub fn filter<K: PartialEq + Clone>(set: Vec<K>, predicate: impl Fn(K) -> bool) -> Vec<K> {
@@ -127,5 +128,17 @@ mod empty_and_each_tests {
         let seen = std::cell::RefCell::new(Vec::new());
         each(vec![1, 2], |x| seen.borrow_mut().push(x));
         assert_eq!(seen.into_inner(), vec![1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    #[test]
+    fn map_keeps_each_value_once() {
+        let mapped = map(vec![3, 1, 2], |x| x % 2);
+        assert_eq!(size(mapped.clone()), 2);
+        assert!(contains(mapped.clone(), 0) && contains(mapped, 1));
     }
 }

@@ -98,7 +98,8 @@ pub fn drop<K: PartialEq, V>(mut dict: Vec<(K, V)>, keys: Vec<K>) -> Vec<(K, V)>
 }
 
 pub fn flip<K: PartialEq + Clone, V: PartialEq + Clone>(dict: Vec<(K, V)>) -> Vec<(V, K)> {
-    dict.into_iter().map(|(k, v)| (v, k)).collect()
+    // Two keys can share a value; the flipped dict keeps that key once.
+    from_list(dict.into_iter().map(|(k, v)| (v, k)).collect())
 }
 
 pub fn any<K, V>(dict: Vec<(K, V)>, predicate: impl Fn(K, V) -> bool) -> bool {
@@ -190,5 +191,17 @@ mod added_tests {
         assert_eq!(d, vec![("a", 2), ("b", 1)]);
         assert!(is_empty::<i64, i64>(vec![]));
         each(d, |_, _| ());
+    }
+}
+
+#[cfg(test)]
+mod flip_tests {
+    use super::*;
+
+    #[test]
+    fn flip_keeps_each_new_key_once() {
+        let flipped = flip(vec![("a", 1), ("b", 1), ("c", 2)]);
+        assert_eq!(size(flipped.clone()), 2);
+        assert_eq!(get(flipped, 1), Ok("b"));
     }
 }
