@@ -126,6 +126,38 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// Gleam's Int has no upper limit; Glust's is 64 bits. Past the limit a
+/// release build used to wrap around silently (`max + 1` printed a large
+/// negative number) while a debug build stopped. Both must stop: a wrong
+/// number is worse than a crash.
+#[test]
+fn an_int_overflow_stops_a_release_build_too() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/int\nimport gleam/io\n\npub fn main() {\n  let assert Ok(max) = int.parse(\"9223372036854775807\")\n  io.println(int.to_string(max + 1))\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--release", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let run = Command::new(work.path().join("target/release/testing"))
+        .output()
+        .expect("run the program");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stdout.contains("-9223372036854775808"), "wrapped: {stdout}");
+    assert!(!run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("overflow"), "{stderr}");
+}
+
 /// A program Gleam rejects must not build. The untyped fallback used to
 /// take over after a type error, built this program (it ignores labels)
 /// and left Gleam's error in a log line.

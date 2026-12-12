@@ -263,8 +263,11 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     // An empty `[workspace]` table opts the generated package out of any parent
     // workspace (e.g. when the project lives inside the glust repo itself), so
     // `cargo` doesn't complain that the package isn't a workspace member.
+    // Gleam's Int never overflows; ours is an i64. Release builds keep the
+    // overflow check that debug builds have, so a too-large number stops the
+    // program instead of wrapping around to a wrong value.
     let manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[workspace]\n{dependencies}"
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[profile.release]\noverflow-checks = true\n\n[workspace]\n{dependencies}"
     );
     fs::write(build_dir.join("Cargo.toml"), manifest).context("write Cargo.toml")?;
 
