@@ -233,6 +233,17 @@ fn generate_custom_type(
     // `Debug`, for `io.debug`'s `T: Debug` generic). Gleam's `==` is
     // structural on every value, so they derive `PartialEq` too.
     out.push_line("#[derive(Clone, Debug, PartialEq)]");
+    // A field that holds a function is a Rust fn pointer, and the derived
+    // `PartialEq` compares it. Gleam's `==` compares such a record without a
+    // word, so rustc's lint about comparing fn pointers is silenced here.
+    let has_fn_field = ty
+        .constructors
+        .iter()
+        .flat_map(|constructor| &constructor.arguments)
+        .any(|arg| is_fn_type(&arg.type_));
+    if has_fn_field {
+        out.push_line("#[allow(unpredictable_function_pointer_comparisons)]");
+    }
 
     let params = typed_params(&ty.typed_parameters);
     // A field that leads back to this type is a `Box` (see
@@ -5125,6 +5136,17 @@ mod tests {
         );
         assert!(code.contains("(rule.check)(text"), "{code}");
         assert!(code.contains("(pair.0)(pair.1"), "{code}");
+    }
+
+    #[test]
+    fn a_type_with_a_function_field_allows_comparing_it() {
+        let code = compile(
+            "pub type Rule {\n  Rule(name: String, check: fn(String) -> Bool)\n}\n\npub type Plain {\n  Plain(name: String)\n}\n",
+        );
+        let allow = "#[allow(unpredictable_function_pointer_comparisons)]";
+        assert_eq!(code.matches(allow).count(), 1, "{code}");
+        let at = code.find(allow).unwrap();
+        assert!(code[at..].trim_start_matches(allow).trim_start().starts_with("pub struct Rule"), "{code}");
     }
 
     #[test]
