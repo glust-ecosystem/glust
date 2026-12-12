@@ -1283,9 +1283,8 @@ fn is_string_type(ty: &TypeAst) -> bool {
 /// `Var` expressions: prelude constructors become Rust values, constructors of
 /// local types become qualified (`Color::Red`), anything else is a variable.
 fn var_to_rust(name: &str, ctx: &Context) -> String {
-    if let Some(prelude) = prelude_constructor(name) {
-        return prelude.to_string();
-    }
+    // A module's own constructor shadows the prelude's of the same name
+    // (`pub type Answer { Yes No Some Ok }`), as in Gleam.
     if let Some(ref_) = ctx.constructors.get(name) {
         return match ref_ {
             ConstructorRef::Struct { type_name, .. } => type_name.clone(),
@@ -1293,6 +1292,9 @@ fn var_to_rust(name: &str, ctx: &Context) -> String {
                 type_name, variant, ..
             } => format!("{type_name}::{variant}"),
         };
+    }
+    if let Some(prelude) = prelude_constructor(name) {
+        return prelude.to_string();
     }
     rust_ident(name)
 }

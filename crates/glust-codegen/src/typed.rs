@@ -1663,7 +1663,7 @@ fn render_call(
     }
     // Constructor calls: `User(id: 5)`, `Green(5)`, `Ok(value)`.
     if let TypedExpr::Var { name, .. } = fun {
-        if let Some(prelude) = prelude_constructor(name) {
+        if let Some(prelude) = typed_prelude_constructor(name, call_type) {
             let args = arguments
                 .iter()
                 .map(|arg| render_arg(arg, generics, ctx))
@@ -3714,7 +3714,7 @@ impl<'a> PatternRender<'a> {
                 type_,
                 ..
             } => {
-                if let Some(prelude) = prelude_constructor(name.as_str()) {
+                if let Some(prelude) = typed_prelude_constructor(name.as_str(), type_) {
                     if arguments.is_empty() {
                         return Ok(prelude.to_string());
                     }
@@ -4147,6 +4147,34 @@ fn constant_to_rust_as(
         Constant::Invalid { .. } => {
             bail!("invalid constant should never reach code generation")
         }
+    }
+}
+
+/// The prelude constructor that `name` is, checked against the type it
+/// builds: Gleam lets a module define its own `Ok`, `Some` or `None`
+/// (`pub type Answer { Yes No Some Ok }`), which shadows the prelude's.
+fn typed_prelude_constructor(name: &str, type_: &Type) -> Option<&'static str> {
+    let built = match type_ {
+        Type::Var { type_: var } => match &*var.borrow() {
+            TypeVar::Link { type_ } => return typed_prelude_constructor(name, type_),
+            _ => return None,
+        },
+        _ => constructed_type(type_),
+    };
+    let Type::Named { module, name: type_name, .. } = built else {
+        return None;
+    };
+    let expected = match name {
+        "True" | "False" => ("gleam", "Bool"),
+        "Nil" => ("gleam", "Nil"),
+        "Ok" | "Error" => ("gleam", "Result"),
+        "Some" | "None" => ("gleam/option", "Option"),
+        _ => return None,
+    };
+    if (module.as_str(), type_name.as_str()) == expected {
+        prelude_constructor(name)
+    } else {
+        None
     }
 }
 
@@ -5420,6 +5448,19 @@ mod tests {
     }
 
     #[test]
+    fn a_constructor_named_like_the_preludes_is_the_modules_own() {
+        let code = compile(
+            "pub type Answer {\n  Yes\n  Some\n  Ok\n}\n\npub type Wrapped {\n  None\n  Error(String)\n}\n\npub fn answer(n: Int) -> Answer {\n  case n {\n    0 -> Yes\n    1 -> Some\n    _ -> Ok\n  }\n}\n\npub fn unwrap(w: Wrapped) -> String {\n  case w {\n    Error(text) -> text\n    None -> \"\"\n  }\n}\n\npub fn wrap(text: String) -> Wrapped {\n  Error(text)\n}\n",
+        );
+        assert!(code.contains("1i64 => Answer::Some,"), "{code}");
+        assert!(code.contains("_ => Answer::Ok,"), "{code}");
+        assert!(code.contains("Wrapped::Error(text) =>"), "{code}");
+        assert!(code.contains("Wrapped::None =>"), "{code}");
+        assert!(code.contains("Wrapped::Error(text"), "{code}");
+        assert!(!code.contains("Err("), "{code}");
+    }
+
+    #[test]
     fn list_tail_pattern_is_a_slice_binding() {
         let code = compile(
             "pub fn sum(xs: List(Int)) -> Int {\n  case xs {\n    [] -> 0\n    [x, ..rest] -> x + sum(rest)\n  }\n}\n",
@@ -5652,7 +5693,9 @@ fn imported_record_path(
     let ValueConstructorVariant::Record { module, .. } = &constructor.variant else {
         return None;
     };
-    if module.as_str() == ctx.current_module || prelude_constructor(name).is_some() {
+    // The prelude's own constructors (module `gleam`) are left to
+    // `var_to_rust`; another module may define its own `Ok` or `Some`.
+    if module.as_str() == ctx.current_module || module.as_str() == "gleam" {
         return None;
     }
     record_info(name, constructed_type(&constructor.type_), ctx).map(|info| constructor_value(&info))
