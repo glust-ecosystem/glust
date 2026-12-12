@@ -13,11 +13,8 @@ use std::path::Path;
 /// Their Rust signatures differ from Gleam's stdlib, so exposing them would
 /// mislead. Fix the signature before removing an entry.
 const RUST_ONLY: &[&str] = &[
-    "int::power",     // Gleam: power(Int, of: Float) -> Result(Float, Nil)
     "int::random",    // Gleam: random(max: Int) -> Int
-    "int::digits",    // Gleam: digits(Int, base: Int) -> Result(List(Int), Nil)
-    "int::undigits",  // Gleam: undigits(List(Int), base: Int) -> Result(Int, Nil)
-    "int::to_base",   // Gleam: to_base_string(Int, base: Int) -> Result(String, Nil)
+    "int::to_base",   // helper; Gleam has to_base_string(Int, base: Int) -> Result(String, Nil)
     "int::byte_size", // not in Gleam's gleam/int
     "int::bit_size",  // not in Gleam's gleam/int
 ];
@@ -85,10 +82,13 @@ fn gleam_declarations_and_rust_implementations_match() {
         }
         for name in &rust {
             let key = format!("{module}::{name}");
-            if !todo.contains(name)
-                && !gleam_bodied.contains(name)
-                && !RUST_ONLY.contains(&key.as_str())
-            {
+            let declared = todo.contains(name) || gleam_bodied.contains(name);
+            if declared && RUST_ONLY.contains(&key.as_str()) {
+                problems.push(format!(
+                    "{key}: listed in RUST_ONLY but gleam/{module}.gleam declares it; take it off the list"
+                ));
+            }
+            if !declared && !RUST_ONLY.contains(&key.as_str()) {
                 problems.push(format!(
                     "{module}.{name}: gleam_{module}.rs has it but gleam/{module}.gleam does not declare it"
                 ));
