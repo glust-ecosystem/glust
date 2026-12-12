@@ -1379,6 +1379,14 @@ fn expr_code(
             for name in &unborrowed {
                 ctx.borrowed_bindings.borrow_mut().remove(name.as_str());
             }
+            // A parameter is an owned value too, and it hides any outer
+            // pattern borrow of the same name (`[_, cost] -> ... fn(cost)`).
+            let shadowed: Vec<String> = arguments
+                .iter()
+                .filter_map(|arg| arg.get_variable_name())
+                .filter(|name| ctx.borrowed_bindings.borrow_mut().remove(name.as_str()))
+                .map(|name| name.to_string())
+                .collect();
             let newly_captured: Vec<_> = captures
                 .iter()
                 .filter(|(name, _)| ctx.captured_bindings.borrow_mut().insert(name.to_string()))
@@ -1394,7 +1402,7 @@ fn expr_code(
             for name in &newly_captured {
                 ctx.captured_bindings.borrow_mut().remove(name.as_str());
             }
-            for name in &unborrowed {
+            for name in unborrowed.iter().chain(&shadowed) {
                 ctx.borrowed_bindings.borrow_mut().insert(name.clone());
             }
             result?;
@@ -5481,6 +5489,17 @@ mod tests {
         );
         assert!(code.contains("#[allow(unused_must_use)]\npub fn main"), "{code}");
         assert!(!code.contains("#[allow(unused_must_use)]\npub fn plain"), "{code}");
+    }
+
+    #[test]
+    fn a_closure_parameter_hides_a_pattern_borrow_of_the_same_name() {
+        // `n` is first a slice-pattern binding (a reference), then the
+        // closure's own Int parameter. The inner closure captures the
+        // parameter, which must not be dereferenced.
+        let code = compile(
+            "pub fn f(xs: List(Int)) -> Int {\n  case xs {\n    [n] -> apply(n, fn(n) { apply(1, fn(m) { m + n }) })\n    _ -> 0\n  }\n}\n\nfn apply(x: Int, f: fn(Int) -> Int) -> Int {\n  f(x)\n}\n",
+        );
+        assert!(!code.contains("let n = *(n);"), "{code}");
     }
 
     #[test]
