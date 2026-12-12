@@ -984,7 +984,11 @@ fn assert_panic(
     ctx: &Context,
 ) -> Result<String> {
     Ok(match message {
-        Some(TypedExpr::String { value, .. }) => format!("panic!(\"assertion failed: {value}\")"),
+        // The message goes in as an argument, never into the format string,
+        // where `{` or `}` in it would be read as a placeholder.
+        Some(TypedExpr::String { value, .. }) => {
+            format!("panic!(\"assertion failed: {{}}\", {})", escape_string(value))
+        }
         Some(message) => format!(
             "panic!(\"assertion failed: {{}}\", {})",
             expr_to_rust(message, generics, ctx)?
@@ -5277,6 +5281,15 @@ mod tests {
         );
         assert!(code.contains("pub struct Chain {"), "{code}");
         assert!(code.contains("pub struct Swapped<T, U> {"), "{code}");
+    }
+
+    #[test]
+    fn string_literals_keep_line_breaks_form_feeds_and_braces() {
+        let code = compile(
+            "pub fn text() -> String {\n  \"one\ntwo\\f\"\n}\n\npub fn get(r: Result(Int, Nil)) -> Int {\n  let assert Ok(n) = r as \"need {n} 100%\"\n  n\n}\n",
+        );
+        assert!(code.contains(r#""one\ntwo\u{0C}".to_string()"#), "{code}");
+        assert!(code.contains(r#"panic!("assertion failed: {}", "need {n} 100%")"#), "{code}");
     }
 
     #[test]

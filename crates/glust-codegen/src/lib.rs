@@ -1314,14 +1314,28 @@ pub(crate) fn rust_ident(name: &str) -> String {
 
 /// Escape a Gleam string literal body as a Rust string literal body.
 pub(crate) fn escape_string(value: &str) -> String {
-    let escaped = value
-        .chars()
-        .flat_map(|c| match c {
-            // gleam-core keeps escapes raw (`\n` stays two chars); Gleam's
-            // escapes match Rust's, so pass them through unchanged.
-            _ => vec![c],
-        })
-        .collect::<String>();
+    // gleam-core keeps escapes raw (`\n` stays two chars). Gleam's escapes
+    // are Rust's (`\n`, `\r`, `\t`, `\"`, `\\`, `\u{..}`) but for `\f`,
+    // which Rust lacks and is written `\u{0C}`. A line break typed inside
+    // the literal is written `\n` (and `\r`), because the emitter indents
+    // every line it writes, which would add spaces to the string.
+    let mut escaped = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('f') => escaped.push_str("\\u{0C}"),
+                Some(next) => {
+                    escaped.push('\\');
+                    escaped.push(next);
+                }
+                None => escaped.push_str("\\\\"),
+            },
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(c),
+        }
+    }
     format!("\"{escaped}\"")
 }
 
