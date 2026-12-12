@@ -30,3 +30,27 @@ pub fn to_string(x: bool) -> String {
 pub fn negate(x: bool) -> bool {
     !x
 }
+
+pub fn and(a: bool, b: bool) -> bool {
+    a && b
+}
+
+pub fn or(a: bool, b: bool) -> bool {
+    a || b
+}
+
+pub fn nor(a: bool, b: bool) -> bool {
+    !(a || b)
+}
+
+pub fn nand(a: bool, b: bool) -> bool {
+    !(a && b)
+}
+
+pub fn exclusive_or(a: bool, b: bool) -> bool {
+    a != b
+}
+
+pub fn exclusive_nor(a: bool, b: bool) -> bool {
+    a == b
+}

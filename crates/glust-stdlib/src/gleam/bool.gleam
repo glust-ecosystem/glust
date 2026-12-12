@@ -33,3 +33,27 @@ pub fn negate(x: Bool) -> Bool {
     False -> True
   }
 }
+
+pub fn and(a: Bool, b: Bool) -> Bool {
+  todo
+}
+
+pub fn or(a: Bool, b: Bool) -> Bool {
+  todo
+}
+
+pub fn nor(a: Bool, b: Bool) -> Bool {
+  todo
+}
+
+pub fn nand(a: Bool, b: Bool) -> Bool {
+  todo
+}
+
+pub fn exclusive_or(a: Bool, b: Bool) -> Bool {
+  todo
+}
+
+pub fn exclusive_nor(a: Bool, b: Bool) -> Bool {
+  todo
+}
