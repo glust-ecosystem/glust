@@ -152,6 +152,24 @@ fn a_type_error_is_shown_before_the_fallback_error() {
     assert!(duplicate < fallback, "{stderr}");
 }
 
+/// Gleam warns about an unused variable; rustc must not warn about it a
+/// second time, pointing into a generated `.rs` file the user never wrote.
+#[test]
+fn an_unused_variable_is_warned_about_once() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/spare.gleam"),
+        "pub fn main() -> Int {\n  let unused = 1\n  2\n}\n",
+    )
+    .unwrap();
+    let output = glust(&["build", "--path"], &project, &work);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Unused variable"), "{stderr}");
+    assert!(!stderr.contains("unused variable: `unused`"), "{stderr}");
+}
+
 /// A syntax error is the same for type analysis and the untyped fallback,
 /// so it is shown once, with its place in the file, and never with a Rust
 /// backtrace: it is the user's mistake, not a crash in Glust.

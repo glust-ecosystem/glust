@@ -187,7 +187,10 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
         .unwrap_or_default();
     let (transpiled, typed) = transpile_package(&all_sources, &external_routing)?;
     for (module, rust) in &transpiled {
-        lib.push_str(&format!("pub mod {module};\n"));
+        // Gleam has already warned about each unused variable; its own
+        // Erlang output turns the Erlang warning off (`nowarn_unused_vars`).
+        // rustc's would repeat it, pointing into the generated file.
+        lib.push_str(&format!("#[allow(unused_variables)]\npub mod {module};\n"));
         fs::write(src_dir.join(format!("{module}.rs")), rust)
             .with_context(|| format!("write module {module}"))?;
     }
