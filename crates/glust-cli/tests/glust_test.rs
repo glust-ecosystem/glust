@@ -222,6 +222,43 @@ fn a_main_that_returns_a_result_builds_without_warnings() {
     assert!(!stderr.contains("warning: unused"), "{stderr}");
 }
 
+/// `utf8_codepoint` and `bytes-size(n)` segments in bit array patterns,
+/// as a parser that reads text byte by byte writes them. They used to stop
+/// the build with "not supported yet". Invalid UTF-8 (a lone lead byte, a
+/// surrogate) must not match, as on Erlang.
+#[test]
+fn utf8_codepoint_patterns_read_characters() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/int\nimport gleam/io\nimport gleam/string\n\nfn codes(b: BitArray) -> List(String) {\n  case b {\n    <<c:utf8_codepoint, rest:bytes>> -> [int.to_string(string.utf_codepoint_to_int(c)), ..codes(rest)]\n    <<>> -> []\n    _ -> [\"bad\"]\n  }\n}\n\nfn tag(b: BitArray) -> String {\n  case b {\n    <<t:bytes-size(2), 0, _:bytes>> -> string.inspect(t)\n    _ -> \"none\"\n  }\n}\n\npub fn main() {\n  io.println(string.join(codes(<<\"a\u{e9}\u{20ac}\u{1f600}\":utf8>>), \",\"))\n  io.println(string.join(codes(<<97, 0xC3>>), \",\"))\n  io.println(string.join(codes(<<0xED, 0xA0, 0x80>>), \",\"))\n  io.println(tag(<<\"ok\":utf8, 0, 9>>))\n  io.println(tag(<<\"ok\":utf8, 1>>))\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let cargo = Command::new("cargo")
+        .args(["build", "-q"])
+        .current_dir(work.path().join("build"))
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run cargo");
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    let run = Command::new(work.path().join("target/debug/testing"))
+        .output()
+        .expect("run the program");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(stdout, "97,233,8364,128512\n97,bad\nbad\n\"ok\"\nnone\n");
+}
+
 /// A program Gleam rejects must not build. The untyped fallback used to
 /// take over after a type error, built this program (it ignores labels)
 /// and left Gleam's error in a log line.

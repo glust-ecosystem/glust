@@ -176,6 +176,18 @@ fn generate_typed_module_inner(
         out.push_line("}");
     }
 
+    // A `utf8_codepoint` segment in a bit array pattern reads one UTF-8
+    // character off the front of a byte slice; invalid UTF-8 does not match,
+    // as on Erlang.
+    if ctx.uses_utf8_split.get() {
+        out.push_line("#[allow(dead_code)]");
+        out.push_line("fn __utf8_split(bytes: &[u8]) -> Option<(u32, &[u8])> {");
+        out.push_line_indented("let len = match *bytes.first()? { 0x00..=0x7f => 1, 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => return None };".to_string());
+        out.push_line_indented("let c = std::str::from_utf8(bytes.get(..len)?).ok()?.chars().next()?;".to_string());
+        out.push_line_indented("Some((c as u32, &bytes[len..]))".to_string());
+        out.push_line("}");
+    }
+
     Ok(out.finish())
 }
 
@@ -3522,6 +3534,12 @@ impl<'a> PatternRender<'a> {
     /// `<<1, x, rest:bytes>>` checks `[1u8, __byte_x, __bytes_rest @ ..]`
     /// and starts the body with `let x = *__byte_x as i64;` and
     /// `let rest = __bytes_rest.to_vec();`.
+    ///
+    /// A `utf8_codepoint` segment has no fixed length, so it ends the slice
+    /// pattern with a rest binder and the next segments become a second,
+    /// chained lift on `__utf8_split(rest)`: `<<c:utf8_codepoint,
+    /// r:bytes>>` is `[__cpr0 @ ..]`, then `Some((__cp_c, [__bytes_r @
+    /// ..]))`.
     fn lift_bit_array(
         &mut self,
         segments: &[gleam_core::ast::BitArraySegment<Pattern<Arc<Type>>, Arc<Type>>],
@@ -3530,21 +3548,67 @@ impl<'a> PatternRender<'a> {
         self.counter += 1;
         let mut items = Vec::new();
         let mut prelude = String::new();
+        // The current lift's view, and its pattern's text around the slice.
+        let mut view = format!("{binder}.as_slice()");
+        let (mut open, mut close) = (String::new(), String::new());
         let last = segments.len().saturating_sub(1);
         for (i, segment) in segments.iter().enumerate() {
             let unsupported = || {
                 anyhow::anyhow!(
                     "this bit array pattern segment is not supported yet (only bytes, \
-                     utf8 string literals and a final `:bytes` or `:bits` rest)"
+                     sized integers, utf8 string literals, `utf8_codepoint`, `bytes-size(n)` \
+                     and a final `:bytes` or `:bits` rest)"
                 )
             };
-            let kind = bit_segment_kind(&segment.options, |v: &Pattern<Arc<Type>>| match v {
+            let size_of = |v: &Pattern<Arc<Type>>| match v {
                 Pattern::Int { int_value, .. }
                 | Pattern::BitArraySize(gleam_core::ast::BitArraySize::Int { int_value, .. }) => {
                     i64::try_from(int_value).ok()
                 }
                 _ => None,
-            })?;
+            };
+            if let Some(bytes) = sized_bytes(&segment.options, size_of) {
+                // `x:bytes-size(2)`: that many single-byte binders.
+                match segment.value.as_ref() {
+                    Pattern::Variable { name, .. } => {
+                        let name = crate::rust_ident(name);
+                        let parts: Vec<String> =
+                            (0..bytes).map(|k| format!("__sb_{name}_{k}")).collect();
+                        items.extend(parts.iter().cloned());
+                        let values: Vec<String> = parts.iter().map(|p| format!("*{p}")).collect();
+                        prelude.push_str(&format!("let {name}: std::vec::Vec<u8> = vec![{}]; ", values.join(", ")));
+                    }
+                    Pattern::Discard { .. } => items.extend(std::iter::repeat_n("_".to_string(), bytes)),
+                    _ => return Err(unsupported()),
+                }
+                continue;
+            }
+            if matches!(segment.options.as_slice(), [gleam_core::ast::BitArrayOption::Utf8Codepoint { .. }]) {
+                let rest = format!("__cpr{}", self.counter);
+                self.counter += 1;
+                items.push(format!("{rest} @ .."));
+                self.lifts.push(Lift {
+                    guard_view: None,
+                    boxed: false,
+                    view: std::mem::replace(&mut view, format!("__utf8_split({rest})")),
+                    pattern: format!("{open}[{}]{close}", std::mem::take(&mut items).join(", ")),
+                    prelude: std::mem::take(&mut prelude),
+                });
+                self.ctx.uses_utf8_split.set(true);
+                let codepoint = match segment.value.as_ref() {
+                    Pattern::Variable { name, .. } => {
+                        let name = crate::rust_ident(name);
+                        prelude.push_str(&format!("let {name}: u32 = __cp_{name}; "));
+                        format!("__cp_{name}")
+                    }
+                    Pattern::Discard { .. } => "_".to_string(),
+                    _ => return Err(unsupported()),
+                };
+                open = format!("Some(({codepoint}, ");
+                close = "))".to_string();
+                continue;
+            }
+            let kind = bit_segment_kind(&segment.options, size_of)?;
             match (kind, segment.value.as_ref()) {
                 (BitSegment::Int { bytes, little, signed }, Pattern::Int { int_value, .. }) => {
                     let literal = int_segment_bytes(i128::try_from(int_value).ok(), bytes, little, signed)
@@ -3601,8 +3665,8 @@ impl<'a> PatternRender<'a> {
         self.lifts.push(Lift {
             guard_view: None,
             boxed: false,
-            view: format!("{binder}.as_slice()"),
-            pattern: format!("[{}]", items.join(", ")),
+            view,
+            pattern: format!("{open}[{}]{close}", items.join(", ")),
             prelude,
         });
         Ok(binder)
@@ -5339,6 +5403,21 @@ mod tests {
     }
 
     #[test]
+    fn utf8_codepoint_and_sized_bytes_segments_in_patterns() {
+        let code = compile(
+            "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<1, c:utf8_codepoint, rest:bytes>> -> 1\n    <<t:bytes-size(2), _:bytes>> -> 2\n    _ -> 0\n  }\n}\n\npub fn g(c: UtfCodepoint) -> BitArray {\n  <<c:utf8_codepoint>>\n}\n",
+        );
+        // The slice pattern ends where the character starts; the rest is a
+        // chained match on `__utf8_split`.
+        assert!(code.contains("[1u8, __cpr"), "{code}");
+        assert!(code.contains("Some((__cp_c, [__bytes_rest @ ..]))"), "{code}");
+        assert!(code.contains("fn __utf8_split(bytes: &[u8]) -> Option<(u32, &[u8])>"), "{code}");
+        assert!(code.contains("[__sb_t_0, __sb_t_1, ..]"), "{code}");
+        assert!(code.contains("let t: std::vec::Vec<u8> = vec![*__sb_t_0, *__sb_t_1];"), "{code}");
+        assert!(code.contains("encode_utf8"), "{code}");
+    }
+
+    #[test]
     fn a_piped_self_tail_call_becomes_a_loop() {
         let code = compile(
             "pub fn count(n: Int, acc: Int) -> Int {\n  case n {\n    0 -> acc\n    _ -> acc + 1 |> count(n - 1, _)\n  }\n}\n",
@@ -5610,12 +5689,36 @@ enum BitSegment {
     Byte,
     /// A `String` with `utf8`: its UTF-8 bytes.
     Utf8,
+    /// A `UtfCodepoint` with `utf8_codepoint`: its UTF-8 bytes.
+    Utf8Codepoint,
     /// A `BitArray` with `bytes` or `bits`: its bytes.
     Bytes,
     /// Any other `Int` whose constant size is a whole number of bytes, up to
     /// 8: `x:16`, `x:size(32)-little`, `x:signed`. Big-endian unless
     /// `little`.
     Int { bytes: usize, little: bool, signed: bool },
+}
+
+/// The byte count of a `bytes` or `bits` segment with a constant `size`
+/// that is a whole number of bytes (`bytes-size(2)`, `bits-size(16)`), or
+/// `None` for any other segment.
+fn sized_bytes<V>(
+    options: &[gleam_core::ast::BitArrayOption<V>],
+    size_of: impl Fn(&V) -> Option<i64>,
+) -> Option<usize> {
+    use gleam_core::ast::BitArrayOption;
+    let (mut unit, mut size, mut explicit_unit) = (None, None, None);
+    for option in options {
+        match option {
+            BitArrayOption::Bytes { .. } => unit = Some(8),
+            BitArrayOption::Bits { .. } => unit = Some(1),
+            BitArrayOption::Size { value, .. } => size = Some(size_of(value)?),
+            BitArrayOption::Unit { value, .. } => explicit_unit = Some(i64::from(*value)),
+            _ => return None,
+        }
+    }
+    let bits = size? * explicit_unit.unwrap_or(unit?);
+    (bits > 0 && bits % 8 == 0).then(|| (bits / 8) as usize)
 }
 
 /// The kind of a bit array segment. `size_of` reads a constant `size`
@@ -5628,6 +5731,7 @@ fn bit_segment_kind<V>(
     match options {
         [] | [BitArrayOption::Int { .. }] => return Ok(BitSegment::Byte),
         [BitArrayOption::Utf8 { .. }] => return Ok(BitSegment::Utf8),
+        [BitArrayOption::Utf8Codepoint { .. }] => return Ok(BitSegment::Utf8Codepoint),
         [BitArrayOption::Bytes { .. }] | [BitArrayOption::Bits { .. }] => {
             return Ok(BitSegment::Bytes);
         }
@@ -5698,6 +5802,9 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
                 out.push_str(&format!("__bits.extend_from_slice(({value}).as_bytes()); "))
             }
             BitSegment::Bytes => out.push_str(&format!("__bits.extend_from_slice(&({value})); ")),
+            BitSegment::Utf8Codepoint => out.push_str(&format!(
+                "__bits.extend_from_slice(char::from_u32(({value}) as u32).expect(\"a UtfCodepoint is a valid char\").encode_utf8(&mut [0u8; 4]).as_bytes()); "
+            )),
             // Truncated to the segment's size, as on Erlang.
             BitSegment::Int { bytes, little: false, .. } => out.push_str(&format!(
                 "__bits.extend_from_slice(&((({value}) as i64).to_be_bytes())[{}..]); ",

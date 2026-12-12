@@ -61,6 +61,9 @@ pub(crate) struct Context {
     pub(crate) boxed_bindings: std::cell::RefCell<HashSet<String>>,
     /// Whether the module's code calls `__unbox`, which is then emitted.
     pub(crate) uses_unbox: std::cell::Cell<bool>,
+    /// Whether the module's code calls `__utf8_split` (a `utf8_codepoint`
+    /// segment in a bit array pattern), which is then emitted.
+    pub(crate) uses_utf8_split: std::cell::Cell<bool>,
     /// Whether the function being generated holds a `case` of function
     /// type, whose arms are `Rc<dyn Fn>`; its type parameters are then
     /// `'static` (see `typed::fn_case`).
@@ -121,6 +124,7 @@ impl Context {
             external_routing: HashMap::new(),
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
+            uses_utf8_split: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
             discards_result: std::cell::Cell::new(false),
             callee: std::cell::Cell::new(false),
@@ -168,6 +172,7 @@ impl Context {
             external_routing: HashMap::new(),
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
+            uses_utf8_split: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
             discards_result: std::cell::Cell::new(false),
             callee: std::cell::Cell::new(false),
