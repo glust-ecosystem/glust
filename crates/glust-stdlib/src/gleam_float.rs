@@ -134,8 +134,14 @@ pub fn max(a: f64, b: f64) -> f64 {
     if a > b { a } else { b }
 }
 
+/// Gleam's `float.clamp`. When the bounds come the other way round, Gleam
+/// swaps them, so the result is always between the two bounds.
 pub fn clamp(x: f64, min_bound: f64, max_bound: f64) -> f64 {
-    min(max(x, min_bound), max_bound)
+    if min_bound >= max_bound {
+        max(min(x, min_bound), max_bound)
+    } else {
+        max(min(x, max_bound), min_bound)
+    }
 }
 
 pub fn negate(x: f64) -> f64 {
@@ -249,5 +255,17 @@ mod patch_0075_tests {
         assert_eq!(exponential(0.0), 1.0);
         assert!(matches!(loosely_compare(1.0, 1.05, 0.1), crate::gleam_order::Order::Eq));
         assert!(matches!(loosely_compare(1.0, 2.0, 0.1), crate::gleam_order::Order::Lt));
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_with_bounds_the_other_way_round_stays_between_them() {
+        assert_eq!(clamp(1.5, 2.0, 3.0), 2.0);
+        assert_eq!(clamp(2.5, 3.0, 2.0), 2.5);
+        assert_eq!(clamp(9.0, 3.0, 2.0), 3.0);
     }
 }

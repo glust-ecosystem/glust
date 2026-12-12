@@ -56,8 +56,14 @@ pub fn compare(a: i64, b: i64) -> crate::gleam_order::Order {
     }
 }
 
-pub fn clamp(x: i64, from: i64, to: i64) -> i64 {
-    x.max(from).min(to)
+/// Gleam's `int.clamp`. When the bounds come the other way round, Gleam
+/// swaps them, so the result is always between the two bounds.
+pub fn clamp(x: i64, min_bound: i64, max_bound: i64) -> i64 {
+    if min_bound >= max_bound {
+        x.min(min_bound).max(max_bound)
+    } else {
+        x.min(max_bound).max(min_bound)
+    }
 }
 
 pub fn parse(string: String) -> Result<i64, ()> {
@@ -349,5 +355,18 @@ mod patch_0075_tests {
         assert_eq!(bitwise_shift_right(-16, 2), -4);
         assert_eq!(bitwise_shift_right(-1, 100), -1);
         assert_eq!(bitwise_shift_right(5, 100), 0);
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_with_bounds_the_other_way_round_stays_between_them() {
+        assert_eq!(clamp(15, 0, 10), 10);
+        assert_eq!(clamp(5, 10, 0), 5);
+        assert_eq!(clamp(15, 10, 0), 10);
+        assert_eq!(clamp(-3, 10, 0), 0);
     }
 }
