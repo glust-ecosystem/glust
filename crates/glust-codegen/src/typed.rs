@@ -1450,8 +1450,12 @@ fn expr_code(
             location,
             ..
         } => {
+            // `echo` hands its value back, so a variable or field it names
+            // is moved into it. Gleam may use that variable again
+            // (`echo names` then `list.length(names)`), so it is cloned as
+            // a call argument would be.
             let value = match expression {
-                Some(expr) => Some(expr_to_rust(expr, generics, ctx)?),
+                Some(expr) => Some(owned_expr(expr, generics, ctx)?),
                 None => None,
             };
             echo_to_rust(value, type_, message.as_deref(), *location, generics, ctx)
@@ -5147,6 +5151,15 @@ mod tests {
         assert_eq!(code.matches(allow).count(), 1, "{code}");
         let at = code.find(allow).unwrap();
         assert!(code[at..].trim_start_matches(allow).trim_start().starts_with("pub struct Rule"), "{code}");
+    }
+
+    #[test]
+    fn an_echoed_variable_can_be_used_again() {
+        let code = compile(
+            "pub fn twice(names: List(String), pair: #(List(Int), Int)) -> Int {\n  echo names\n  echo pair.0\n  case names {\n    [] -> pair.1\n    _ -> pair.1 + 1\n  }\n}\n",
+        );
+        assert!(code.contains("let __echo = names.clone();"), "{code}");
+        assert!(code.contains("let __echo = pair.0.clone();"), "{code}");
     }
 
     #[test]
