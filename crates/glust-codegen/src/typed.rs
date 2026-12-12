@@ -180,6 +180,17 @@ fn generate_typed_module_inner(
     // A `utf8_codepoint` segment in a bit array pattern reads one UTF-8
     // character off the front of a byte slice; invalid UTF-8 does not match,
     // as on Erlang.
+    // A `bytes-size(n)` segment with a size known only at run time splits
+    // the rest of the bytes; too few bytes, or a negative size, do not
+    // match, as on Erlang.
+    if ctx.uses_bytes_split.get() {
+        out.push_line("#[allow(dead_code)]");
+        out.push_line("fn __bytes_split(bytes: &[u8], n: i64) -> Option<(&[u8], &[u8])> {");
+        out.push_line_indented("let n = usize::try_from(n).ok()?;".to_string());
+        out.push_line_indented("(n <= bytes.len()).then(|| bytes.split_at(n))".to_string());
+        out.push_line("}");
+    }
+
     if ctx.uses_utf8_split.get() {
         out.push_line("#[allow(dead_code)]");
         out.push_line("fn __utf8_split(bytes: &[u8]) -> Option<(u32, &[u8])> {");
@@ -3610,6 +3621,36 @@ impl<'a> PatternRender<'a> {
                 }
                 continue;
             }
+            if let Some(size) = variable_byte_size(&segment.options) {
+                // `x:bytes-size(n)` with `n` known only when matching, often
+                // read earlier in the same pattern (`<<len, x:bytes-size(len),
+                // rest:bytes>>`). The bytes so far end this lift; the next
+                // one splits the rest at `n` bytes. The size is computed in
+                // the next lift's view, after this lift's prelude bound `len`.
+                let rest = format!("__vsr{}", self.counter);
+                self.counter += 1;
+                items.push(format!("{rest} @ .."));
+                self.lifts.push(Lift {
+                    guard_view: None,
+                    boxed: false,
+                    view: std::mem::replace(&mut view, format!("__bytes_split({rest}, {size})")),
+                    pattern: format!("{open}[{}]{close}", std::mem::take(&mut items).join(", ")),
+                    prelude: std::mem::take(&mut prelude),
+                });
+                self.ctx.uses_bytes_split.set(true);
+                let part = match segment.value.as_ref() {
+                    Pattern::Variable { name, .. } => {
+                        let name = crate::rust_ident(name);
+                        prelude.push_str(&format!("let {name}: std::vec::Vec<u8> = __vsb_{name}.to_vec(); "));
+                        format!("__vsb_{name}")
+                    }
+                    Pattern::Discard { .. } => "_".to_string(),
+                    _ => return Err(unsupported()),
+                };
+                open = format!("Some(({part}, ");
+                close = "))".to_string();
+                continue;
+            }
             if matches!(segment.options.as_slice(), [gleam_core::ast::BitArrayOption::Utf8Codepoint { .. }]) {
                 let rest = format!("__cpr{}", self.counter);
                 self.counter += 1;
@@ -5434,6 +5475,19 @@ mod tests {
     }
 
     #[test]
+    fn bytes_segments_sized_at_run_time_split_the_rest() {
+        let code = compile(
+            "pub fn first(b: BitArray) -> BitArray {\n  case b {\n    <<len, text:bytes-size(len), _:bytes>> -> text\n    <<n, _:bytes-size(n * 2 - 1), rest:bytes>> -> rest\n    _ -> <<>>\n  }\n}\n",
+        );
+        assert!(code.contains("fn __bytes_split(bytes: &[u8], n: i64) -> Option<(&[u8], &[u8])> {"), "{code}");
+        assert!(
+            code.contains("let len = *__byte_len as i64; matches!(__bytes_split(__vsr1, *std::borrow::Borrow::<i64>::borrow(&len)), Some((__vsb_text, [..])))"),
+            "{code}"
+        );
+        assert!(code.contains("__bytes_split(__vsr1, (*std::borrow::Borrow::<i64>::borrow(&n) * 2i64) - 1i64)"), "{code}");
+    }
+
+    #[test]
     fn utf8_codepoint_and_sized_bytes_segments_in_patterns() {
         let code = compile(
             "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<1, c:utf8_codepoint, rest:bytes>> -> 1\n    <<t:bytes-size(2), _:bytes>> -> 2\n    _ -> 0\n  }\n}\n\npub fn g(c: UtfCodepoint) -> BitArray {\n  <<c:utf8_codepoint>>\n}\n",
@@ -5759,6 +5813,56 @@ fn sized_bytes<V>(
     }
     let bits = size? * explicit_unit.unwrap_or(unit?);
     (bits > 0 && bits % 8 == 0).then(|| (bits / 8) as usize)
+}
+
+/// Rust code (an `i64`) for the size of a `bytes` segment whose size is not
+/// a constant: a variable, `+`, `-` or `*` of sizes, or a block. `None` for
+/// any other segment, including a constant size (see `sized_bytes`).
+fn variable_byte_size(options: &[gleam_core::ast::BitArrayOption<Pattern<Arc<Type>>>]) -> Option<String> {
+    use gleam_core::ast::{BitArrayOption, BitArraySize};
+    let mut bytes = false;
+    let mut size = None;
+    for option in options {
+        match option {
+            BitArrayOption::Bytes { .. } => bytes = true,
+            BitArrayOption::Size { value, .. } => match value.as_ref() {
+                Pattern::BitArraySize(size_value @ (BitArraySize::Variable { .. }
+                | BitArraySize::BinaryOperator { .. }
+                | BitArraySize::Block { .. })) => size = Some(size_value),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    fn code(size: &BitArraySize<Arc<Type>>) -> Option<String> {
+        use gleam_core::ast::IntOperator;
+        Some(match size {
+            BitArraySize::Int { int_value, .. } => format!("{}i64", i64::try_from(int_value).ok()?),
+            // The variable may be a Gleam `Int` or a borrowed one.
+            BitArraySize::Variable { name, .. } => format!("*std::borrow::Borrow::<i64>::borrow(&{})", crate::rust_ident(name)),
+            BitArraySize::BinaryOperator { operator, left, right, .. } => {
+                let op = match operator {
+                    IntOperator::Add => "+",
+                    IntOperator::Subtract => "-",
+                    IntOperator::Multiply => "*",
+                    _ => return None,
+                };
+                let operand = |side: &BitArraySize<Arc<Type>>| -> Option<String> {
+                    let text = code(side)?;
+                    Some(match side {
+                        BitArraySize::BinaryOperator { .. } => format!("({text})"),
+                        _ => text,
+                    })
+                };
+                format!("{} {op} {}", operand(left)?, operand(right)?)
+            }
+            BitArraySize::Block { inner, .. } => code(inner)?,
+        })
+    }
+    if !bytes {
+        return None;
+    }
+    code(size?)
 }
 
 /// The kind of a bit array segment. `size_of` reads a constant `size`

@@ -259,6 +259,41 @@ fn utf8_codepoint_patterns_read_characters() {
     assert_eq!(stdout, "97,233,8364,128512\n97,bad\nbad\n\"ok\"\nnone\n");
 }
 
+/// A `bytes-size(n)` segment whose size is read earlier in the same pattern
+/// (a length-prefixed string) matches; too few bytes do not match. Glust
+/// used to refuse any size that was not a constant.
+#[test]
+fn length_prefixed_bytes_patterns_read_strings() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/bit_array\nimport gleam/io\nimport gleam/string\n\nfn read(b: BitArray) -> List(String) {\n  case b {\n    <<len, text:bytes-size(len), rest:bytes>> ->\n      case bit_array.to_string(text) {\n        Ok(s) -> [s, ..read(rest)]\n        Error(_) -> [\"?\"]\n      }\n    <<>> -> []\n    _ -> [\"short\"]\n  }\n}\n\npub fn main() {\n  io.println(string.join(read(<<4, \"dawn\":utf8, 0, 6, \"harbor\":utf8>>), \",\"))\n  io.println(string.join(read(<<1, \"a\":utf8, 3, \"bc\":utf8>>), \",\"))\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let cargo = Command::new("cargo")
+        .args(["build", "-q"])
+        .current_dir(work.path().join("build"))
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run cargo");
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    let run = Command::new(work.path().join("target/debug/testing"))
+        .output()
+        .expect("run the program");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "dawn,,harbor\na,short\n");
+}
+
 /// A failed `let assert` is reported as `gleam run` reports it (the
 /// Gleam compiler's `gleam@@main.erl`): Gleam's message, the unmatched
 /// value, and the Gleam file, function and line, with exit status 1. It
