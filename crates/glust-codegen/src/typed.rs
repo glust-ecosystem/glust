@@ -3607,8 +3607,8 @@ impl<'a> PatternRender<'a> {
             let unsupported = || {
                 anyhow::anyhow!(
                     "this bit array pattern segment is not supported yet (only bytes, \
-                     sized integers, utf8 string literals, `utf8_codepoint`, `bytes-size(n)` \
-                     and a final `:bytes` or `:bits` rest)"
+                     sized integers, floats, utf8, utf16 and utf32 string literals, \
+                     `utf8_codepoint`, `bytes-size(n)` and a final `:bytes` or `:bits` rest)"
                 )
             };
             let size_of = |v: &Pattern<Arc<Type>>| match v {
@@ -3757,6 +3757,20 @@ impl<'a> PatternRender<'a> {
                     prelude.push_str(&format!("let {name} = *__byte_{name} as i64; "));
                 }
                 (BitSegment::Byte, Pattern::Discard { .. }) => items.push("_".to_string()),
+                (BitSegment::Utf16Or32 { wide, little }, Pattern::String { value, .. }) => {
+                    let text = crate::unescape_string(value).ok_or_else(unsupported)?;
+                    let units: Vec<Vec<u8>> = if wide {
+                        text.chars().map(|c| (c as u32).to_be_bytes().to_vec()).collect()
+                    } else {
+                        text.encode_utf16().map(|u| u.to_be_bytes().to_vec()).collect()
+                    };
+                    for mut unit in units {
+                        if little {
+                            unit.reverse();
+                        }
+                        items.extend(unit.iter().map(|b| format!("{b}u8")));
+                    }
+                }
                 (BitSegment::Utf8, Pattern::String { value, .. }) => {
                     // gleam-core keeps the literal's escapes raw.
                     let text = crate::unescape_string(value).ok_or_else(unsupported)?;
@@ -5516,6 +5530,17 @@ mod tests {
     }
 
     #[test]
+    fn utf16_and_utf32_segments_encode_strings() {
+        let code = compile(
+            "pub fn f(s: String) -> BitArray {\n  <<s:utf16, s:utf32-little>>\n}\n\npub fn g(b: BitArray) -> Int {\n  case b {\n    <<\"a\":utf16-little, _:bytes>> -> 1\n    <<\"a\":utf32>> -> 2\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("for __u in (s).encode_utf16() { __bits.extend_from_slice(&__u.to_be_bytes()); }"), "{code}");
+        assert!(code.contains("for __c in (s).chars() { __bits.extend_from_slice(&(__c as u32).to_le_bytes()); }"), "{code}");
+        assert!(code.contains("[97u8, 0u8, ..]"), "{code}");
+        assert!(code.contains("[0u8, 0u8, 0u8, 97u8]"), "{code}");
+    }
+
+    #[test]
     fn float_segments_are_written_and_read() {
         let code = compile(
             "pub fn f(x: Float) -> BitArray {\n  <<x:float, x:float-little-size(32)>>\n}\n\npub fn g(b: BitArray) -> Float {\n  case b {\n    <<1, y:float-size(32), _:bytes>> -> y\n    _ -> 0.0\n  }\n}\n",
@@ -5849,6 +5874,11 @@ enum BitSegment {
     /// A `Float` with `float`: 8 bytes, or 4 with `size(32)`. Big-endian
     /// unless `little`.
     Float { bytes: usize, little: bool },
+    /// A `String` with `utf16` (`wide` false) or `utf32` (`wide` true): its
+    /// characters in that encoding. Big-endian unless `little`.
+    Utf16Or32 { wide: bool, little: bool },
+    /// A `UtfCodepoint` with `utf16_codepoint` or `utf32_codepoint`.
+    Utf16Or32Codepoint { wide: bool, little: bool },
 }
 
 /// The byte count of a `bytes` or `bits` segment with a constant `size`
@@ -5939,11 +5969,25 @@ fn bit_segment_kind<V>(
         }
         _ => {}
     }
+    // `utf16` and `utf32` take only an endianness (the Gleam typer checks).
+    let little = options.iter().any(|o| matches!(o, BitArrayOption::Little { .. }));
+    for option in options {
+        match option {
+            BitArrayOption::Utf16 { .. } => return Ok(BitSegment::Utf16Or32 { wide: false, little }),
+            BitArrayOption::Utf32 { .. } => return Ok(BitSegment::Utf16Or32 { wide: true, little }),
+            BitArrayOption::Utf16Codepoint { .. } => {
+                return Ok(BitSegment::Utf16Or32Codepoint { wide: false, little });
+            }
+            BitArrayOption::Utf32Codepoint { .. } => {
+                return Ok(BitSegment::Utf16Or32Codepoint { wide: true, little });
+            }
+            _ => {}
+        }
+    }
     let unsupported = || {
         anyhow::anyhow!(
             "bit array segments with a size that is not a constant whole number of bytes \
-             (up to 64 bits), 16-bit floats, or utf16, utf32 or native options, are not \
-             supported yet"
+             (up to 64 bits), 16-bit floats, or the native option, are not supported yet"
         )
     };
     let (mut size, mut unit, mut little, mut signed) = (8i64, 1i64, false, false);
@@ -6026,6 +6070,22 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
             BitSegment::Int { bytes, little: true, .. } => out.push_str(&format!(
                 "__bits.extend_from_slice(&((({value}) as i64).to_le_bytes())[..{bytes}]); "
             )),
+            BitSegment::Utf16Or32 { wide, little } => {
+                let order = if *little { "le" } else { "be" };
+                out.push_str(&if *wide {
+                    format!("for __c in ({value}).chars() {{ __bits.extend_from_slice(&(__c as u32).to_{order}_bytes()); }} ")
+                } else {
+                    format!("for __u in ({value}).encode_utf16() {{ __bits.extend_from_slice(&__u.to_{order}_bytes()); }} ")
+                });
+            }
+            BitSegment::Utf16Or32Codepoint { wide, little } => {
+                let order = if *little { "le" } else { "be" };
+                out.push_str(&if *wide {
+                    format!("__bits.extend_from_slice(&(({value}) as u32).to_{order}_bytes()); ")
+                } else {
+                    format!("for __u in char::from_u32(({value}) as u32).expect(\"a UtfCodepoint is a valid char\").encode_utf16(&mut [0u16; 2]) {{ __bits.extend_from_slice(&__u.to_{order}_bytes()); }} ")
+                });
+            }
             // A 32-bit float that does not fit is an error on Erlang.
             BitSegment::Float { bytes, little } => {
                 let (ty, order) = (if *bytes == 4 { "f32" } else { "f64" }, if *little { "le" } else { "be" });

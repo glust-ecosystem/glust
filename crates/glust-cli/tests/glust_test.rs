@@ -259,6 +259,44 @@ fn utf8_codepoint_patterns_read_characters() {
     assert_eq!(stdout, "97,233,8364,128512\n97,bad\nbad\n\"ok\"\nnone\n");
 }
 
+/// `utf16` and `utf32` segments write a string in that encoding (big-endian
+/// unless `little`), and a string literal with one of them matches those
+/// bytes in a pattern.
+#[test]
+fn utf16_and_utf32_segments_encode_strings() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/io\nimport gleam/string\n\npub fn main() {\n  let word = \"a\\u{1F642}\"\n  io.println(string.inspect(<<word:utf16>>))\n  io.println(string.inspect(<<word:utf32-little>>))\n  case <<word:utf16-little>> {\n    <<\"a\":utf16-little, _:bytes>> -> io.println(\"starts with a\")\n    _ -> io.println(\"no\")\n  }\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let cargo = Command::new("cargo")
+        .args(["build", "-q"])
+        .current_dir(work.path().join("build"))
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run cargo");
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    let run = Command::new(work.path().join("target/debug/testing"))
+        .output()
+        .expect("run the program");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "<<0, 97, 216, 61, 222, 66>>\n<<97, 0, 0, 0, 66, 246, 1, 0>>\nstarts with a\n"
+    );
+}
+
 /// `float` segments, 64 and 32 bits, big and little, are written and read as
 /// on Erlang; bytes holding an infinity or NaN do not match a float.
 #[test]
