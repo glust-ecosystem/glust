@@ -26,3 +26,5 @@ pub fn fav_color() -> Color {
 pub const step = 2
 
 pub const labels = ["a", "b"]
+
+pub const unit_name = "metre"
