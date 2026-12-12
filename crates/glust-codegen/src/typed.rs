@@ -161,6 +161,7 @@ fn generate_typed_module_inner(
 
     for function in &module.definitions.functions {
         let name = function.name.as_ref().map_or("", |(_, name)| name.as_str());
+        *ctx.current_function.borrow_mut() = name.to_string();
         generate_function(&mut out, function, &ctx)
             .context(at("function", name, function.location))?;
         out.newline();
@@ -1030,7 +1031,14 @@ fn emit_statements_in(
             Statement::Assert(assert) => {
                 // `assert bool_expr` — a plain boolean assertion.
                 let value = expr_to_rust(&assert.value, generics, ctx)?;
-                let fail = assert_panic(assert.message.as_ref(), generics, ctx)?;
+                let fail = crash_code(
+                    "assert",
+                    assert.message.as_ref(),
+                    assert.location.start,
+                    None,
+                    generics,
+                    ctx,
+                )?;
                 let sep = if i == last { "" } else { ";" };
                 out.push_line(format!("if !({value}) {{ {fail} }}{sep}"));
             }
@@ -1039,26 +1047,42 @@ fn emit_statements_in(
     Ok(())
 }
 
-/// The `panic!` for a failed `assert` or `let assert`. A literal message is
-/// written into the format string, as before; any other message is a
-/// `String` expression, evaluated only when the assertion fails.
-fn assert_panic(
+/// A Gleam crash (`panic`, `todo`, `assert`, `let assert`): a call to the
+/// runtime's `crash`, which reports it as `gleam run` does, with the Gleam
+/// file, module, function and line (Gleam's `gleam@@main.erl`). A message
+/// is a `String` expression, evaluated only when the program crashes.
+/// `value` is Rust code for the Gleam text of a `let assert`'s unmatched
+/// value.
+fn crash_code(
+    kind: &str,
     message: Option<&TypedExpr>,
+    offset: u32,
+    value: Option<String>,
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
-    Ok(match message {
-        // The message goes in as an argument, never into the format string,
-        // where `{` or `}` in it would be read as a placeholder.
+    let message = match message {
         Some(TypedExpr::String { value, .. }) => {
-            format!("panic!(\"assertion failed: {{}}\", {})", escape_string(value))
+            format!("Some({}.to_string())", escape_string(value))
         }
         Some(message) => format!(
-            "panic!(\"assertion failed: {{}}\", {})",
+            "Some(std::string::String::from({}))",
             expr_to_rust(message, generics, ctx)?
         ),
-        None => "panic!(\"assertion failed\")".to_string(),
-    })
+        None => "None".to_string(),
+    };
+    let value = match value {
+        Some(code) => format!("Some({code})"),
+        None => "None".to_string(),
+    };
+    Ok(format!(
+        "crate::gleam_inspect::crash({}, {}, {}, {}, {}, {message}, {value})",
+        escape_string(kind),
+        escape_string(&ctx.echo_file),
+        escape_string(&ctx.current_module),
+        escape_string(&ctx.current_function.borrow()),
+        line_of(&ctx.line_starts, offset),
+    ))
 }
 
 /// Render `let assert pattern = value`, restructuring the rest of the block
@@ -1081,7 +1105,23 @@ fn emit_assert(
         AssignmentKind::Assert { message, .. } => message,
         _ => unreachable!("called for a non-assert assignment"),
     };
-    let fail = assert_panic(message.as_ref(), generics, ctx)?;
+    // The report shows the value that did not match, as Gleam's does. The
+    // failing arm binds it by reference (`ref __unmatched`); a list subject
+    // is a slice there, so it is made a `Vec` again to be printed.
+    let unmatched = if is_list_pattern(&assignment.pattern) {
+        "&__unmatched.to_vec()"
+    } else {
+        "__unmatched"
+    };
+    let shown = inspect_code(unmatched, &assignment.value.type_(), &HashMap::new(), 0, ctx).ok();
+    let fail = crash_code(
+        "let assert",
+        message.as_ref(),
+        assignment.location.start,
+        shown,
+        generics,
+        ctx,
+    )?;
     let mut renderer = PatternRender::new(ctx);
 
     // A list pattern matches a `Vec` via slice patterns, which require a
@@ -1147,7 +1187,7 @@ fn emit_assert(
             arm.push_line("},");
             out.push_line(arm.finish_inline());
         }
-        out.push_line(format!("_ => {fail},"));
+        out.push_line(format!("#[allow(unused_variables)] ref __unmatched => {fail},"));
     }
     out.push_line("}");
     if tail {
@@ -1588,25 +1628,12 @@ fn expr_code(
         TypedExpr::TupleIndex { index, tuple, .. } => {
             Ok(format!("{}.{index}", expr_to_rust(tuple, generics, ctx)?))
         }
-        TypedExpr::Todo { message, .. } => match message {
-            Some(boxed) => {
-                if let TypedExpr::String { value, .. } = boxed.as_ref() {
-                    Ok(format!("todo!({})", escape_string(value)))
-                } else {
-                    // As for `panic`: the message is a value, not a format.
-                    Ok(format!("todo!(\"{{}}\", {})", expr_to_rust(boxed, generics, ctx)?))
-                }
-            }
-            None => Ok("todo!()".to_string()),
-        },
-        TypedExpr::Panic { message, .. } => match message {
-            // `panic!` takes a format string; a Gleam message is a value.
-            Some(message) => Ok(format!(
-                "panic!(\"{{}}\", {})",
-                expr_to_rust(message, generics, ctx)?
-            )),
-            None => Ok("panic!()".to_string()),
-        },
+        TypedExpr::Todo {
+            message, location, ..
+        } => crash_code("todo", message.as_deref(), location.start, None, generics, ctx),
+        TypedExpr::Panic {
+            message, location, ..
+        } => crash_code("panic", message.as_deref(), location.start, None, generics, ctx),
         TypedExpr::Echo {
             expression,
             message,
@@ -5247,8 +5274,10 @@ mod tests {
         // The subject is cloned, so `pair` can still be used afterwards.
         assert!(code.contains("match pair.clone() {"), "{code}");
         assert!(code.contains("(1i64, b) => {"), "{code}");
+        // A failed match crashes as Gleam does, naming the Gleam place and
+        // showing the unmatched value.
         assert!(
-            code.contains("_ => panic!(\"assertion failed\"),"),
+            code.contains("#[allow(unused_variables)] ref __unmatched => crate::gleam_inspect::crash(\"let assert\", \"src/main.gleam\", \"main\", \"get\", 2, None, Some(crate::gleam_inspect::tuple(vec!["),
             "{code}"
         );
         assert!(code.contains("        b"), "{code}");
@@ -5541,7 +5570,7 @@ mod tests {
             "pub fn text() -> String {\n  \"one\ntwo\\f\"\n}\n\npub fn get(r: Result(Int, Nil)) -> Int {\n  let assert Ok(n) = r as \"need {n} 100%\"\n  n\n}\n",
         );
         assert!(code.contains(r#""one\ntwo\u{0C}".to_string()"#), "{code}");
-        assert!(code.contains(r#"panic!("assertion failed: {}", "need {n} 100%")"#), "{code}");
+        assert!(code.contains(r#""get", 7, Some("need {n} 100%".to_string()), "#), "{code}");
     }
 
     #[test]
@@ -5679,11 +5708,11 @@ mod tests {
             "pub fn f(n: Int, why: String) -> Int {\n  assert n > 0 as why\n  let assert 1 = n as { \"bad \" <> why }\n  echo n as why\n  todo as why\n}\n",
         );
         assert!(
-            code.contains("panic!(\"assertion failed: {}\", why)"),
+            code.contains("crate::gleam_inspect::crash(\"assert\", \"src/main.gleam\", \"main\", \"f\", 2, Some(std::string::String::from(why)), None)"),
             "{code}"
         );
         assert!(code.contains("crate::gleam_inspect::echo(\"src/main.gleam\", 4, Some(&why), &(&__echo).to_string());"), "{code}");
-        assert!(code.contains("todo!(\"{}\", why)"), "{code}");
+        assert!(code.contains("crate::gleam_inspect::crash(\"todo\", \"src/main.gleam\", \"main\", \"f\", 5, Some(std::string::String::from(why)), None)"), "{code}");
     }
 
     #[test]

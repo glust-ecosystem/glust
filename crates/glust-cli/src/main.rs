@@ -343,8 +343,10 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
         // space is reserved, not committed, until used). Gleam ignores what
         // `main` returns, so the value is dropped with `let _` (a `Result`
         // would otherwise give rustc's unused-result warning).
+        // A Gleam crash (`panic`, `todo`, a failed `assert`) is reported as
+        // `gleam run` reports it, and exits with status 1 as it does.
         let entry = format!(
-            "fn main() {{\n    let child = std::thread::Builder::new()\n        .stack_size(1 << 30)\n        .spawn(|| {{ let _ = {name}::{main_module}::main(); }})\n        .expect(\"spawn main thread\");\n    if child.join().is_err() {{\n        std::process::exit(101);\n    }}\n}}\n"
+            "fn main() {{\n    {name}::gleam_inspect::report_crashes();\n    let child = std::thread::Builder::new()\n        .stack_size(1 << 30)\n        .spawn(|| {{ let _ = {name}::{main_module}::main(); }})\n        .expect(\"spawn main thread\");\n    if child.join().is_err() {{\n        std::process::exit(if {name}::gleam_inspect::crashed() {{ 1 }} else {{ 101 }});\n    }}\n}}\n"
         );
         fs::write(src_dir.join("main.rs"), entry).context("write binary entrypoint")?;
     }

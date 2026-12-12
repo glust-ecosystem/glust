@@ -16,6 +16,95 @@ pub fn echo(file: &str, line: u32, message: Option<&str>, value: &str) {
     eprint!("\u{1b}[90m{file}:{line}\u{1b}[39m{message}\n{value}\n");
 }
 
+/// A Gleam crash: a `panic`, `todo`, `assert` or `let assert` that failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crash {
+    /// `panic`, `todo`, `assert` or `let assert`.
+    pub kind: &'static str,
+    /// The source file as Gleam names it (`src/app.gleam`).
+    pub file: &'static str,
+    /// The Gleam module (`app`, `outline/parse`).
+    pub module: &'static str,
+    pub function: &'static str,
+    pub line: u32,
+    pub message: String,
+    /// The Gleam text of the value a `let assert` did not match.
+    pub value: Option<String>,
+}
+
+thread_local! {
+    static LAST_CRASH: std::cell::RefCell<Option<Crash>> = const { std::cell::RefCell::new(None) };
+}
+
+static CRASHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop the program for a Gleam crash. The panic carries the message (so a
+/// test runner that catches it can show it); the details wait in a
+/// thread-local for the hook that `report_crashes` installs.
+pub fn crash(
+    kind: &'static str,
+    file: &'static str,
+    module: &'static str,
+    function: &'static str,
+    line: u32,
+    message: Option<String>,
+    value: Option<String>,
+) -> ! {
+    let message = message.unwrap_or_else(|| default_message(kind).to_string());
+    let crash = Crash { kind, file, module, function, line, message: message.clone(), value };
+    LAST_CRASH.with(|last| *last.borrow_mut() = Some(crash));
+    std::panic::panic_any(message)
+}
+
+/// The message Gleam gives a crash that has no `as "..."` of its own
+/// (`compiler-core/src/erlang.rs`).
+pub fn default_message(kind: &str) -> &'static str {
+    match kind {
+        "panic" => "`panic` expression evaluated.",
+        "todo" => "`todo` expression evaluated. This code has not yet been implemented.",
+        "let assert" => "Pattern match failed, no pattern matched the value.",
+        _ => "Assertion failed.",
+    }
+}
+
+/// The report `gleam run` prints for a crash on Erlang (its
+/// `gleam@@main.erl`): the kind in red, the message, the unmatched value
+/// for `let assert`, then the stack trace. Glust has no Gleam stack trace,
+/// so only the frame where the crash happened is listed; Erlang lists the
+/// callers too.
+pub fn report(crash: &Crash) -> String {
+    let details = match &crash.value {
+        Some(value) => format!("unmatched value:\n  {value}\n\n"),
+        None => String::new(),
+    };
+    format!(
+        "\u{1b}[31;1mruntime error\u{1b}[39m: {}\u{1b}[0m\n\n{}\n\n{details}stacktrace:\n  {}.{}\u{1b}[90m {}:{}\u{1b}[0m\n\n",
+        crash.kind, crash.message, crash.module, crash.function, crash.file, crash.line
+    )
+}
+
+/// Install a panic hook that prints a Gleam crash as `gleam run` does. Any
+/// other panic (a Rust one, such as an integer overflow) keeps Rust's own
+/// report.
+pub fn report_crashes() {
+    let rust_report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        match LAST_CRASH.with(|last| last.borrow_mut().take()) {
+            Some(crash) => {
+                CRASHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprint!("{}", report(&crash));
+            }
+            None => rust_report(info),
+        }
+    }));
+}
+
+/// Whether the program stopped for a Gleam crash: `gleam run` then exits
+/// with status 1.
+pub fn crashed() -> bool {
+    CRASHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn bool(value: bool) -> String {
     if value { "True" } else { "False" }.to_string()
 }
@@ -224,5 +313,40 @@ mod set_tests {
         let members = vec!["10".to_string(), "2".to_string()];
         assert_eq!(set(members, true), "Set(dict.from_list([#(2, []), #(10, [])]))");
         assert_eq!(set(Vec::new(), false), "Set(dict.from_list([]))");
+    }
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+
+    /// The layout of `gleam@@main.erl` in the Gleam compiler: red kind,
+    /// message, unmatched value (only for `let assert`), stack trace frame
+    /// with the place in grey.
+    #[test]
+    fn a_crash_report_follows_gleam_run() {
+        let crash = Crash {
+            kind: "let assert",
+            file: "src/app.gleam",
+            module: "app/parse",
+            function: "line",
+            line: 12,
+            message: default_message("let assert").to_string(),
+            value: Some("Error(Nil)".to_string()),
+        };
+        assert_eq!(
+            report(&crash),
+            "\u{1b}[31;1mruntime error\u{1b}[39m: let assert\u{1b}[0m\n\n\
+             Pattern match failed, no pattern matched the value.\n\n\
+             unmatched value:\n  Error(Nil)\n\n\
+             stacktrace:\n  app/parse.line\u{1b}[90m src/app.gleam:12\u{1b}[0m\n\n"
+        );
+        let panic = Crash { kind: "panic", value: None, message: "boom".into(), ..crash };
+        assert_eq!(
+            report(&panic),
+            "\u{1b}[31;1mruntime error\u{1b}[39m: panic\u{1b}[0m\n\nboom\n\n\
+             stacktrace:\n  app/parse.line\u{1b}[90m src/app.gleam:12\u{1b}[0m\n\n"
+        );
+        assert_eq!(default_message("todo"), "`todo` expression evaluated. This code has not yet been implemented.");
     }
 }

@@ -259,6 +259,49 @@ fn utf8_codepoint_patterns_read_characters() {
     assert_eq!(stdout, "97,233,8364,128512\n97,bad\nbad\n\"ok\"\nnone\n");
 }
 
+/// A failed `let assert` is reported as `gleam run` reports it (the
+/// Gleam compiler's `gleam@@main.erl`): Gleam's message, the unmatched
+/// value, and the Gleam file, function and line, with exit status 1. It
+/// used to be a Rust panic naming the generated `.rs` file, with status 101.
+#[test]
+fn a_failed_let_assert_is_reported_as_gleam_does() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/int\nimport gleam/io\n\nfn parse(text: String) -> Int {\n  let assert Ok(n) = int.parse(text)\n  n\n}\n\npub fn main() {\n  io.println(int.to_string(parse(\"12\")))\n  io.println(int.to_string(parse(\"twelve\")))\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let cargo = Command::new("cargo")
+        .args(["build", "-q"])
+        .current_dir(work.path().join("build"))
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run cargo");
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    let run = Command::new(work.path().join("target/debug/testing"))
+        .output()
+        .expect("run the program");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "12\n");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr),
+        "\u{1b}[31;1mruntime error\u{1b}[39m: let assert\u{1b}[0m\n\n\
+         Pattern match failed, no pattern matched the value.\n\n\
+         unmatched value:\n  Error(Nil)\n\n\
+         stacktrace:\n  testing.parse\u{1b}[90m src/testing.gleam:5\u{1b}[0m\n\n"
+    );
+    assert_eq!(run.status.code(), Some(1));
+}
+
 /// A program Gleam rejects must not build. The untyped fallback used to
 /// take over after a type error, built this program (it ignores labels)
 /// and left Gleam's error in a log line.

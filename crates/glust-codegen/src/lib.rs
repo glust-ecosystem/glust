@@ -89,6 +89,9 @@ pub(crate) struct Context {
     /// (`src/app.gleam`) and the byte offset where each of its lines starts.
     pub(crate) echo_file: String,
     pub(crate) line_starts: Vec<u32>,
+    /// The Gleam function being generated, for the place a crash report
+    /// names (`panic`, `todo`, `assert`, `let assert`).
+    pub(crate) current_function: std::cell::RefCell<String>,
     /// Values imported by name (`import config.{limit as max}`): the name
     /// used here, mapped to the module and the value's own name. Used to
     /// find a constant again after Gleam's variant inference has turned it
@@ -132,6 +135,7 @@ impl Context {
             tail_calls: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
+            current_function: std::cell::RefCell::new(String::new()),
             unqualified_values: HashMap::new(),
         };
 
@@ -180,6 +184,7 @@ impl Context {
             tail_calls: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
+            current_function: std::cell::RefCell::new(String::new()),
             unqualified_values: HashMap::new(),
         };
 
