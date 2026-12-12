@@ -105,3 +105,27 @@ pub fn symmetric_difference<K: PartialEq + Clone>(set_a: Vec<K>, set_b: Vec<K>) 
     let in_b_not_a: Vec<K> = set_b.into_iter().filter(|e| !set_a.contains(e)).collect();
     in_a_not_b.into_iter().chain(in_b_not_a).collect()
 }
+
+pub fn is_empty<K>(set: Vec<K>) -> bool {
+    set.is_empty()
+}
+
+pub fn each<K, T>(set: Vec<K>, fun: impl Fn(K) -> T) {
+    for member in set {
+        let _ = fun(member);
+    }
+}
+
+#[cfg(test)]
+mod empty_and_each_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_each() {
+        assert!(is_empty(Vec::<i64>::new()));
+        assert!(!is_empty(vec![1]));
+        let seen = std::cell::RefCell::new(Vec::new());
+        each(vec![1, 2], |x| seen.borrow_mut().push(x));
+        assert_eq!(seen.into_inner(), vec![1, 2]);
+    }
+}

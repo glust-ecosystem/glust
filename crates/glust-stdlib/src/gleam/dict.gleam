@@ -42,7 +42,7 @@ pub fn has_key(dict: Dict(key, value), key: key) -> Bool {
   todo
 }
 
-pub fn delete(dict: Dict(key, value), key: key) -> Dict(key, value) {
+pub fn delete(from dict: Dict(key, value), delete key: key) -> Dict(key, value) {
   todo
 }
 
@@ -54,7 +54,7 @@ pub fn update(
   todo
 }
 
-pub fn merge(base: Dict(key, value), over: Dict(key, value)) -> Dict(key, value) {
+pub fn merge(into base: Dict(key, value), from over: Dict(key, value)) -> Dict(key, value) {
   todo
 }
 
@@ -70,15 +70,15 @@ pub fn map_values(in dict: Dict(key, value), with fun: fn(key, value) -> b) -> D
   todo
 }
 
-pub fn filter(dict: Dict(key, value), fun: fn(key, value) -> Bool) -> Dict(key, value) {
+pub fn filter(in dict: Dict(key, value), keeping fun: fn(key, value) -> Bool) -> Dict(key, value) {
   todo
 }
 
-pub fn take(dict: Dict(key, value), keys: List(key)) -> Dict(key, value) {
+pub fn take(from dict: Dict(key, value), keeping keys: List(key)) -> Dict(key, value) {
   todo
 }
 
-pub fn drop(dict: Dict(key, value), keys: List(key)) -> Dict(key, value) {
+pub fn drop(from dict: Dict(key, value), drop keys: List(key)) -> Dict(key, value) {
   todo
 }
 
