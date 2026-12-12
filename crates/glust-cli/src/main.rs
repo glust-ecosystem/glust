@@ -712,6 +712,7 @@ fn run() -> i32 {{
     std::panic::set_hook(Box::new(|_| {{}}));
     let mut failed = 0;
     for (name, test) in &tests {{
+        let _ = {crate_name}::gleam_inspect::take_crash();
         match std::panic::catch_unwind(*test) {{
             Ok(()) => println!("ok   {{name}}"),
             Err(payload) => {{
@@ -722,6 +723,14 @@ fn run() -> i32 {{
                     .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_default();
                 println!("FAIL {{name}}: {{message}}");
+                // A Gleam crash (panic, todo, assert, let assert) also
+                // says where, and what a `let assert` did not match.
+                if let Some(crash) = {crate_name}::gleam_inspect::take_crash() {{
+                    println!("  at {{}}:{{}}", crash.file, crash.line);
+                    if let Some(value) = crash.value {{
+                        println!("  unmatched value: {{value}}");
+                    }}
+                }}
             }}
         }}
     }}

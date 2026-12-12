@@ -56,6 +56,13 @@ pub fn crash(
     std::panic::panic_any(message)
 }
 
+/// The details of the last Gleam crash on this thread, taken (so the
+/// next crash starts clean). `glust test` uses this to say where a test
+/// failed and, for `let assert`, the value that did not match.
+pub fn take_crash() -> Option<Crash> {
+    LAST_CRASH.with(|last| last.borrow_mut().take())
+}
+
 /// The message Gleam gives a crash that has no `as "..."` of its own
 /// (`compiler-core/src/erlang.rs`).
 pub fn default_message(kind: &str) -> &'static str {

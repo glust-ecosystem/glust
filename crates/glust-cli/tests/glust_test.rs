@@ -26,9 +26,17 @@ fn runs_tests_reports_failures_and_exit_code() {
     );
     assert!(stdout.contains("ok   calc_test.add_test"), "{stdout}");
     assert!(stdout.contains("ok   calc_test.add_zero_test"), "{stdout}");
-    assert!(stdout.contains("FAIL calc_test.wrong_sum_test"), "{stdout}");
+    // A failure names the Gleam file and line, and for `let assert` the
+    // value that did not match, as `gleam test` does.
     assert!(
-        stdout.contains("FAIL calc_test.panics_with_message_test: boom"),
+        stdout.contains(
+            "FAIL calc_test.wrong_sum_test: Pattern match failed, no pattern matched the value.\n  \
+             at test/calc_test.gleam:12\n  unmatched value: 5\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("FAIL calc_test.panics_with_message_test: boom\n  at test/calc_test.gleam:16\n"),
         "{stdout}"
     );
     assert!(!stdout.contains("helper_test"), "{stdout}");
