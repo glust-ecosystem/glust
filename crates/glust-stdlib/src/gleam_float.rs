@@ -17,11 +17,10 @@ pub fn divide(a: f64, b: f64) -> Result<f64, ()> {
     if b == 0.0 { Err(()) } else { Ok(a / b) }
 }
 
-/// As in Gleam, a whole number keeps its `.0` (`1.0`, not `1`). Rust's
-/// `Debug` format does that, and uses an exponent for very large or small
-/// values (`1e21`).
+/// A float as Gleam on Erlang writes it (`1000.0` is `1.0e3`); the rule
+/// is in `gleam_inspect::float`, which `echo` uses too.
 pub fn to_string(x: f64) -> String {
-    format!("{x:?}")
+    crate::gleam_inspect::float(x)
 }
 
 /// A `Float`, as in Gleam's stdlib, not an `Int`.
@@ -54,6 +53,38 @@ mod tests {
         assert_eq!(super::to_string(-3.0), "-3.0");
         assert_eq!(super::to_string(2.5), "2.5");
         assert_eq!(super::to_string(0.1), "0.1");
+    }
+
+    #[test]
+    fn floats_print_as_erlang_fwrite_g() {
+        let cases = [
+            (1.0, "1.0"),
+            (2.1, "2.1"),
+            (11.11, "11.11"),
+            (1.0e300, "1.0e300"),
+            (1.5e300, "1.5e300"),
+            (1.0e-300, "1.0e-300"),
+            (1.5e-300, "1.5e-300"),
+            (100.0, "100.0"),
+            (1000.0, "1.0e3"),
+            (1024.0, "1024.0"),
+            (1500.0, "1.5e3"),
+            (12000.0, "1.2e4"),
+            (123456.0, "123456.0"),
+            (1234560.0, "1234560.0"),
+            (0.5, "0.5"),
+            (0.05, "0.05"),
+            (0.001, "0.001"),
+            (0.0001, "0.0001"),
+            (0.00001, "1.0e-5"),
+            (0.000123, "1.23e-4"),
+            (-2.5, "-2.5"),
+            (-1000.0, "-1.0e3"),
+            (0.1 + 0.2, "0.30000000000000004"),
+        ];
+        for (value, text) in cases {
+            assert_eq!(super::to_string(value), text, "{value:?}");
+        }
     }
 
     #[test]

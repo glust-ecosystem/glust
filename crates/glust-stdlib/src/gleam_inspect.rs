@@ -20,13 +20,63 @@ pub fn bool(value: bool) -> String {
     if value { "True" } else { "False" }.to_string()
 }
 
-/// A float as Gleam prints it: the shortest form that reads back the same,
-/// always with a `.0` when it has no fraction (`1.0`, `1.0e20`).
-pub fn float(value: f64) -> String {
-    let text = format!("{value:?}");
-    match text.find('e') {
-        Some(at) if !text[..at].contains('.') => format!("{}.0{}", &text[..at], &text[at..]),
-        _ => text,
+/// A float as Gleam on Erlang writes it, for `echo`, `string.inspect` and
+/// `float.to_string`: Erlang's `io_lib_format:fwrite_g`.
+///
+/// It takes the shortest digits that read back as the same float (Rust's
+/// `{:e}` gives the same digits), then writes them plainly or with an
+/// exponent, whichever needs fewer extra characters. So `1024.0` stays as
+/// it is but `1000.0` is `1.0e3`, `0.001` stays but `0.00001` is
+/// `1.0e-5`, and an exponent always has a digit after the point
+/// (`1.0e300`, not `1e300`).
+///
+/// The rule that picks between the two forms is from memory of OTP's
+/// `io_lib_format.erl` (`insert_decimal`); the `1.0e300` and `1.5e-300`
+/// forms match the Gleam compiler's own Erlang `echo` snapshot.
+pub fn float(x: f64) -> String {
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
+    }
+    if !x.is_finite() {
+        // The BEAM has no infinity or NaN; Rust can make them, so say so.
+        return format!("{x:?}");
+    }
+    let sign = if x < 0.0 { "-" } else { "" };
+    let scientific = format!("{:e}", x.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let exponent: i64 = exponent.parse().unwrap_or(0);
+    format!("{sign}{}", insert_decimal(exponent + 1, &digits))
+}
+
+/// Erlang's `insert_decimal(Place, Digits)`: `Place` is where the point
+/// goes, counted from the left of the digits.
+fn insert_decimal(place: i64, digits: &str) -> String {
+    let len = digits.len() as i64;
+    if place == 0 {
+        return format!("0.{digits}");
+    }
+    if place > 0 && place < len {
+        let (whole, fraction) = digits.split_at(place as usize);
+        return format!("{whole}.{fraction}");
+    }
+    let exponent = (place - 1).to_string();
+    let exponent_dot = if len == 1 { 2 } else { 1 };
+    let exponent_cost = exponent.len() as i64 + 1 + exponent_dot;
+    let with_exponent = || match digits.split_at(1) {
+        (first, "") => format!("{first}.0e{exponent}"),
+        (first, rest) => format!("{first}.{rest}e{exponent}"),
+    };
+    if place < 0 {
+        if 2 - place <= exponent_cost {
+            format!("0.{}{digits}", "0".repeat((-place) as usize))
+        } else {
+            with_exponent()
+        }
+    } else if place - len + 2 <= exponent_cost {
+        format!("{digits}{}.0", "0".repeat((place - len) as usize))
+    } else {
+        with_exponent()
     }
 }
 
