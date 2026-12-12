@@ -734,14 +734,16 @@ fn run() -> i32 {{
 
 /// Recursively collect `.gleam` files under `root`, skipping hidden/build dirs.
 /// The package roots of every path dependency, direct or not, in the order
-/// found. Read from `[dependencies]` in each `gleam.toml`; entries without a
-/// `path` (Hex packages) are not supported by Glust and are skipped with a
-/// message.
+/// found. Read from `[dependencies]` in each `gleam.toml`, and from
+/// `[dev-dependencies]` in the root package's only, as Gleam does: the root
+/// package's `test/` and `dev/` modules are always compiled, so its dev
+/// dependencies are too. Entries without a `path` (Hex packages) are not
+/// supported by Glust and are skipped with a message.
 fn path_dependencies(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
     let root_real = root.canonicalize_utf8().context("resolve project path")?;
     let mut found: Vec<Utf8PathBuf> = Vec::new();
     let mut seen = vec![root_real.clone()];
-    let mut stack = vec![root_real];
+    let mut stack = vec![root_real.clone()];
     while let Some(package) = stack.pop() {
         let manifest = package.join("gleam.toml");
         if !manifest.exists() {
@@ -750,9 +752,15 @@ fn path_dependencies(root: &Utf8PathBuf) -> Result<Vec<Utf8PathBuf>> {
         let text = fs::read_to_string(&manifest).with_context(|| format!("read {manifest}"))?;
         let value: toml::Value =
             toml::from_str(&text).with_context(|| format!("parse {manifest}"))?;
-        let Some(deps) = value.get("dependencies").and_then(|d| d.as_table()) else {
-            continue;
+        let tables: &[&str] = if package == root_real {
+            &["dependencies", "dev-dependencies"]
+        } else {
+            &["dependencies"]
         };
+        let deps = tables
+            .iter()
+            .filter_map(|table| value.get(*table).and_then(|d| d.as_table()))
+            .flatten();
         for (name, spec) in deps {
             let Some(path) = spec.get("path").and_then(|p| p.as_str()) else {
                 info!("{manifest}: skipping `{name}`; Glust supports only path dependencies");

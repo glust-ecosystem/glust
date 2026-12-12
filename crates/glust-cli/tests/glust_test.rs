@@ -63,6 +63,49 @@ fn path_dependencies_are_compiled_with_the_package() {
     assert!(stdout.contains("2 passed, 0 failed"), "{stdout}");
 }
 
+/// `[dev-dependencies]` with a `path` in the root package are compiled with
+/// it, so its tests can import them, as in Gleam. A dependency's own
+/// dev-dependencies are not (this one points nowhere and is not read).
+#[test]
+fn dev_dependencies_of_the_root_package_are_compiled() {
+    let work = copy_fixture("pathdeps");
+    let root = work.path().join("pathdeps");
+    let check = root.join("glue/glust_check");
+    std::fs::create_dir_all(check.join("src")).unwrap();
+    std::fs::write(
+        check.join("gleam.toml"),
+        "name = \"glust_check\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nmissing = { path = \"../does_not_exist\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        check.join("src/glust_check.gleam"),
+        "pub fn twice(x: Int) -> Int {\n  x * 2\n}\n",
+    )
+    .unwrap();
+    let app = root.join("app");
+    let manifest = std::fs::read_to_string(app.join("gleam.toml")).unwrap();
+    std::fs::write(
+        app.join("gleam.toml"),
+        format!("{manifest}\n[dev-dependencies]\nglust_check = {{ path = \"../glue/glust_check\" }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("test/check_test.gleam"),
+        "import glust_check\n\npub fn twice_test() {\n  let assert 6 = glust_check.twice(3)\n}\n",
+    )
+    .unwrap();
+    let output = glust(&["test", "--path"], &app, &work);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("ok   check_test.twice_test"), "{stdout}");
+    assert!(stdout.contains("3 passed, 0 failed"), "{stdout}");
+}
+
 #[test]
 fn path_dependency_errors_name_the_problem() {
     // A module name defined twice.
