@@ -28,16 +28,31 @@ pub fn contains(string: String, substring: String) -> bool {
     string.contains(&substring)
 }
 
+/// The characters Gleam's `trim` functions remove. Gleam on Erlang calls
+/// `string:trim`, whose default set is Unicode's Pattern_White_Space: tab,
+/// line feed, vertical tab, form feed, carriage return, space, next line
+/// (U+0085), the left-to-right and right-to-left marks (U+200E, U+200F) and
+/// the line and paragraph separators (U+2028, U+2029). Rust's `str::trim`
+/// uses White_Space instead, which also removes a no-break space (U+00A0),
+/// the em space and the ideographic space, and keeps the two marks.
+fn is_pattern_white_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{0085}' | '\u{200E}'
+            | '\u{200F}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 pub fn trim(string: String) -> String {
-    string.trim().to_string()
+    string.trim_matches(is_pattern_white_space).to_string()
 }
 
 pub fn trim_start(string: String) -> String {
-    string.trim_start().to_string()
+    string.trim_start_matches(is_pattern_white_space).to_string()
 }
 
 pub fn trim_end(string: String) -> String {
-    string.trim_end().to_string()
+    string.trim_end_matches(is_pattern_white_space).to_string()
 }
 
 /// An empty pattern leaves the string as it is: Gleam on Erlang calls
@@ -208,6 +223,14 @@ pub fn crop(string: String, substring: String) -> String {
 
 #[cfg(test)]
 mod added_tests {
+    #[test]
+    fn trim_removes_what_erlang_removes() {
+        assert_eq!(super::trim("\u{00A0}nbsp\u{3000}".into()), "\u{00A0}nbsp\u{3000}");
+        assert_eq!(super::trim_start("\u{200E} lrm".into()), "lrm");
+        assert_eq!(super::trim(" \t\r\n\u{0085}x\u{2029}\u{000B}".into()), "x");
+        assert_eq!(super::trim_end("x\u{00A0}".into()), "x\u{00A0}");
+    }
+
     #[test]
     fn replace_with_an_empty_pattern_changes_nothing() {
         assert_eq!(super::replace("abc".into(), "".into(), "-".into()), "abc");
