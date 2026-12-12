@@ -200,6 +200,19 @@ fn generate_typed_module_inner(
         out.push_line("}");
     }
 
+    if ctx.uses_float_split.get() {
+        // A float segment matches only bytes that hold a finite float, as
+        // on Erlang: NaN and the infinities do not match.
+        out.push_line("#[allow(dead_code)]");
+        out.push_line("fn __float_split(bytes: &[u8], size: usize, little: bool) -> Option<(f64, &[u8])> {");
+        out.push_line_indented("let (head, rest) = bytes.split_at_checked(size)?;".to_string());
+        out.push_line_indented("let mut head = head.to_vec();".to_string());
+        out.push_line_indented("if little { head.reverse(); }".to_string());
+        out.push_line_indented("let value = if size == 4 { f32::from_be_bytes(head.try_into().ok()?) as f64 } else { f64::from_be_bytes(head.try_into().ok()?) };".to_string());
+        out.push_line_indented("value.is_finite().then_some((value, rest))".to_string());
+        out.push_line("}");
+    }
+
     Ok(out.finish())
 }
 
@@ -3677,6 +3690,34 @@ impl<'a> PatternRender<'a> {
                 continue;
             }
             let kind = bit_segment_kind(&segment.options, size_of)?;
+            if let BitSegment::Float { bytes, little } = kind {
+                // Reading a float can fail (NaN and the infinities do not
+                // match), so, as for `utf8_codepoint`, the bytes so far end
+                // this lift and the next one reads the float.
+                let rest = format!("__flr{}", self.counter);
+                self.counter += 1;
+                items.push(format!("{rest} @ .."));
+                self.lifts.push(Lift {
+                    guard_view: None,
+                    boxed: false,
+                    view: std::mem::replace(&mut view, format!("__float_split({rest}, {bytes}, {little})")),
+                    pattern: format!("{open}[{}]{close}", std::mem::take(&mut items).join(", ")),
+                    prelude: std::mem::take(&mut prelude),
+                });
+                self.ctx.uses_float_split.set(true);
+                let part = match segment.value.as_ref() {
+                    Pattern::Variable { name, .. } => {
+                        let name = crate::rust_ident(name);
+                        prelude.push_str(&format!("let {name}: f64 = __fl_{name}; "));
+                        format!("__fl_{name}")
+                    }
+                    Pattern::Discard { .. } => "_".to_string(),
+                    _ => return Err(unsupported()),
+                };
+                open = format!("Some(({part}, ");
+                close = "))".to_string();
+                continue;
+            }
             match (kind, segment.value.as_ref()) {
                 (BitSegment::Int { bytes, little, signed }, Pattern::Int { int_value, .. }) => {
                     let literal = int_segment_bytes(i128::try_from(int_value).ok(), bytes, little, signed)
@@ -5475,6 +5516,20 @@ mod tests {
     }
 
     #[test]
+    fn float_segments_are_written_and_read() {
+        let code = compile(
+            "pub fn f(x: Float) -> BitArray {\n  <<x:float, x:float-little-size(32)>>\n}\n\npub fn g(b: BitArray) -> Float {\n  case b {\n    <<1, y:float-size(32), _:bytes>> -> y\n    _ -> 0.0\n  }\n}\n",
+        );
+        assert!(code.contains("let __f = (x) as f64;"), "{code}");
+        assert!(code.contains("__f.to_be_bytes()"), "{code}");
+        assert!(code.contains("let __f = (x) as f32;"), "{code}");
+        assert!(code.contains("__f.to_le_bytes()"), "{code}");
+        assert!(code.contains("__float_split(__flr1, 4, false)"), "{code}");
+        assert!(code.contains("Some((__fl_y, [..]))"), "{code}");
+        assert!(code.contains("fn __float_split(bytes: &[u8], size: usize, little: bool) -> Option<(f64, &[u8])> {"), "{code}");
+    }
+
+    #[test]
     fn bytes_segments_sized_at_run_time_split_the_rest() {
         let code = compile(
             "pub fn first(b: BitArray) -> BitArray {\n  case b {\n    <<len, text:bytes-size(len), _:bytes>> -> text\n    <<n, _:bytes-size(n * 2 - 1), rest:bytes>> -> rest\n    _ -> <<>>\n  }\n}\n",
@@ -5791,6 +5846,9 @@ enum BitSegment {
     /// 8: `x:16`, `x:size(32)-little`, `x:signed`. Big-endian unless
     /// `little`.
     Int { bytes: usize, little: bool, signed: bool },
+    /// A `Float` with `float`: 8 bytes, or 4 with `size(32)`. Big-endian
+    /// unless `little`.
+    Float { bytes: usize, little: bool },
 }
 
 /// The byte count of a `bytes` or `bits` segment with a constant `size`
@@ -5884,13 +5942,18 @@ fn bit_segment_kind<V>(
     let unsupported = || {
         anyhow::anyhow!(
             "bit array segments with a size that is not a constant whole number of bytes \
-             (up to 64 bits), or with float, utf16, utf32 or native options, are not \
+             (up to 64 bits), 16-bit floats, or utf16, utf32 or native options, are not \
              supported yet"
         )
     };
     let (mut size, mut unit, mut little, mut signed) = (8i64, 1i64, false, false);
+    let float = options.iter().any(|o| matches!(o, BitArrayOption::Float { .. }));
+    if float {
+        size = 64;
+    }
     for option in options {
         match option {
+            BitArrayOption::Float { .. } => {}
             BitArrayOption::Int { .. } | BitArrayOption::Big { .. } | BitArrayOption::Unsigned { .. } => {}
             BitArrayOption::Little { .. } => little = true,
             BitArrayOption::Signed { .. } => signed = true,
@@ -5904,6 +5967,12 @@ fn bit_segment_kind<V>(
         return Err(unsupported());
     }
     let bytes = (bits / 8) as usize;
+    if float {
+        return match bytes {
+            4 | 8 => Ok(BitSegment::Float { bytes, little }),
+            _ => Err(unsupported()),
+        };
+    }
     if bytes == 1 && !signed {
         return Ok(BitSegment::Byte);
     }
@@ -5957,6 +6026,14 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
             BitSegment::Int { bytes, little: true, .. } => out.push_str(&format!(
                 "__bits.extend_from_slice(&((({value}) as i64).to_le_bytes())[..{bytes}]); "
             )),
+            // A 32-bit float that does not fit is an error on Erlang.
+            BitSegment::Float { bytes, little } => {
+                let (ty, order) = (if *bytes == 4 { "f32" } else { "f64" }, if *little { "le" } else { "be" });
+                out.push_str(&format!(
+                    "{{ let __f = ({value}) as {ty}; if !__f.is_finite() {{ panic!(\"the float does not fit a {} bit segment\") }} __bits.extend_from_slice(&__f.to_{order}_bytes()); }} ",
+                    bytes * 8
+                ));
+            }
         }
     }
     out.push_str("__bits }");

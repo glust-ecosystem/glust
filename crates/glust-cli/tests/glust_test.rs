@@ -259,6 +259,43 @@ fn utf8_codepoint_patterns_read_characters() {
     assert_eq!(stdout, "97,233,8364,128512\n97,bad\nbad\n\"ok\"\nnone\n");
 }
 
+/// `float` segments, 64 and 32 bits, big and little, are written and read as
+/// on Erlang; bytes holding an infinity or NaN do not match a float.
+#[test]
+fn float_segments_round_trip() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/io\nimport gleam/string\n\nfn read(b: BitArray) -> String {\n  case b {\n    <<x:float>> -> string.inspect(x)\n    <<x:float-little-size(32)>> -> string.inspect(x)\n    _ -> \"no\"\n  }\n}\n\npub fn main() {\n  io.println(string.inspect(<<21.5:float>>))\n  io.println(read(<<21.5:float>>))\n  io.println(read(<<0.75:float-little-size(32)>>))\n  io.println(read(<<0x7F, 0xF0, 0, 0, 0, 0, 0, 0>>))\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let cargo = Command::new("cargo")
+        .args(["build", "-q"])
+        .current_dir(work.path().join("build"))
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run cargo");
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    let run = Command::new(work.path().join("target/debug/testing"))
+        .output()
+        .expect("run the program");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "<<64, 53, 128, 0, 0, 0, 0, 0>>\n21.5\n0.75\nno\n"
+    );
+}
+
 /// A `bytes-size(n)` segment whose size is read earlier in the same pattern
 /// (a length-prefixed string) matches; too few bytes do not match. Glust
 /// used to refuse any size that was not a constant.
