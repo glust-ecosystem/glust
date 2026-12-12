@@ -34,11 +34,23 @@ pub fn ceiling(x: f64) -> f64 {
 }
 
 pub fn round(x: f64) -> i64 {
-    x.round() as i64
+    whole_to_int(x.round())
 }
 
 pub fn truncate(x: f64) -> i64 {
-    x.trunc() as i64
+    whole_to_int(x.trunc())
+}
+
+/// Gleam's `Int` has no limit, so `float.round(1.0e20)` is
+/// 100000000000000000000. Ours is an `i64`, and `as` would quietly give
+/// the nearest limit instead. Stop, as an `Int` overflow does (patch 0102).
+fn whole_to_int(x: f64) -> i64 {
+    // 2^63 is exact as an f64; every whole f64 below it fits.
+    if x >= -9_223_372_036_854_775_808.0 && x < 9_223_372_036_854_775_808.0 {
+        x as i64
+    } else {
+        panic!("attempt to convert a Float too large for an Int: {x}")
+    }
 }
 
 pub fn absolute_value(x: f64) -> f64 {
@@ -267,5 +279,30 @@ mod clamp_tests {
         assert_eq!(clamp(1.5, 2.0, 3.0), 2.0);
         assert_eq!(clamp(2.5, 3.0, 2.0), 2.5);
         assert_eq!(clamp(9.0, 3.0, 2.0), 3.0);
+    }
+}
+
+#[cfg(test)]
+mod whole_to_int_tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_float_that_fits_converts() {
+        assert_eq!(round(2.5), 3);
+        assert_eq!(round(-2.5), -3);
+        assert_eq!(truncate(-7.9), -7);
+        assert_eq!(truncate(-9.223372036854775808e18), i64::MIN);
+    }
+
+    #[test]
+    #[should_panic(expected = "too large for an Int")]
+    fn truncate_past_the_int_limit_stops() {
+        truncate(1.0e20);
+    }
+
+    #[test]
+    #[should_panic(expected = "too large for an Int")]
+    fn round_past_the_int_limit_stops() {
+        round(-1.0e20);
     }
 }
