@@ -164,10 +164,12 @@ pub fn dict(mut pairs: Vec<(String, String)>, numeric_keys: bool) -> String {
     format!("dict.from_list([{}])", items.join(", "))
 }
 
-/// A set, its members in text form. Not checked against Gleam itself.
-pub fn set(mut members: Vec<String>) -> String {
-    members.sort();
-    format!("set.from_list([{}])", members.join(", "))
+/// A set, its members in text form. On Erlang a Gleam set is the record
+/// `Set(dict: Dict(member, Token))` with the token `[]`, and `echo` has no
+/// special case for it, so it prints as that record around its dict.
+pub fn set(members: Vec<String>, numeric_members: bool) -> String {
+    let pairs = members.into_iter().map(|m| (m, "[]".to_string())).collect();
+    format!("Set({})", dict(pairs, numeric_members))
 }
 
 /// A function with `arity` arguments: `//fn(a, b) { ... }`.
@@ -210,5 +212,17 @@ mod tests {
         );
         assert_eq!(function(2), "//fn(a, b) { ... }");
         assert_eq!(function(0), "//fn() { ... }");
+    }
+}
+
+#[cfg(test)]
+mod set_tests {
+    use super::*;
+
+    #[test]
+    fn a_set_prints_as_the_erlang_record_around_its_dict() {
+        let members = vec!["10".to_string(), "2".to_string()];
+        assert_eq!(set(members, true), "Set(dict.from_list([#(2, []), #(10, [])]))");
+        assert_eq!(set(Vec::new(), false), "Set(dict.from_list([]))");
     }
 }

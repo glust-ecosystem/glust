@@ -2111,8 +2111,10 @@ fn inspect_code(
                     Ok(format!("{RT}::list(({value}).iter().map(|{x}| {each}).collect())"))
                 }
                 ("gleam/set", "Set") => {
-                    let each = inner(&x, &*argument(0)?)?;
-                    Ok(format!("{RT}::set(({value}).iter().map(|{x}| {each}).collect())"))
+                    let member = argument(0)?;
+                    let numeric = is_named(&member, "gleam", "Int") || is_named(&member, "gleam", "Float");
+                    let each = inner(&x, &member)?;
+                    Ok(format!("{RT}::set(({value}).iter().map(|{x}| {each}).collect(), {numeric})"))
                 }
                 ("gleam/dict", "Dict") => {
                     let (key, item) = (argument(0)?, argument(1)?);
