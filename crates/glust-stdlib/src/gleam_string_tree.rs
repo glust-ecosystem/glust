@@ -1,62 +1,144 @@
 //! Rust implementation of `gleam/string_tree`.
 
-#[derive(Debug, Clone, PartialEq)]
+/// A string tree is a shared tree of string pieces, as Erlang's iodata is,
+/// so that `append` and `prepend` cost the same however long the tree is.
+/// Generated code clones a value each time it passes one on, and a tree that
+/// held a `Vec` of its pieces made every `append` in a loop copy all the
+/// pieces so far: 100,000 appends took minutes. Cloning this tree copies one
+/// pointer.
+#[derive(Clone)]
 pub struct StringTree {
-    parts: Vec<String>,
+    node: Option<std::rc::Rc<Node>>,
+    len: usize,
+}
+
+enum Node {
+    Parts(Vec<String>),
+    Join(StringTree, StringTree),
 }
 
 impl StringTree {
     pub fn new() -> Self {
-        StringTree { parts: Vec::new() }
+        StringTree { node: None, len: 0 }
     }
 
     pub fn from_string(string: String) -> Self {
+        Self::from_parts(vec![string])
+    }
+
+    fn from_parts(parts: Vec<String>) -> Self {
+        let len = parts.iter().map(|s| s.len()).sum();
         StringTree {
-            parts: vec![string],
+            node: Some(std::rc::Rc::new(Node::Parts(parts))),
+            len,
         }
     }
 
-    pub fn append(mut self, extra: StringTree) -> Self {
-        self.parts.extend(extra.parts);
-        self
+    fn join_two(left: StringTree, right: StringTree) -> Self {
+        match (&left.node, &right.node) {
+            (None, _) => right,
+            (_, None) => left,
+            _ => {
+                let len = left.len + right.len;
+                StringTree {
+                    node: Some(std::rc::Rc::new(Node::Join(left, right))),
+                    len,
+                }
+            }
+        }
     }
 
-    pub fn prepend(mut self, extra: StringTree) -> Self {
-        let mut new_parts = extra.parts;
-        new_parts.append(&mut self.parts);
-        StringTree { parts: new_parts }
+    /// The pieces in order, walked without recursion (a tree built by a long
+    /// loop of appends is as deep as the loop).
+    fn parts(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut stack: Vec<&StringTree> = vec![self];
+        while let Some(tree) = stack.pop() {
+            match tree.node.as_deref() {
+                None => {}
+                Some(Node::Parts(parts)) => out.extend(parts.iter().map(|s| s.as_str())),
+                Some(Node::Join(left, right)) => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn append(self, extra: StringTree) -> Self {
+        Self::join_two(self, extra)
+    }
+
+    pub fn prepend(self, extra: StringTree) -> Self {
+        Self::join_two(extra, self)
     }
 
     pub fn to_string(self) -> String {
-        self.parts.concat()
+        let mut out = String::with_capacity(self.len);
+        for part in self.parts() {
+            out.push_str(part);
+        }
+        out
     }
 
     pub fn byte_size(&self) -> i64 {
-        self.parts.iter().map(|s| s.len()).sum::<usize>() as i64
+        self.len as i64
     }
 
     pub fn inspect(self) -> Self {
-        eprintln!("{:?}", self.parts);
+        eprintln!("{:?}", self.parts());
         self
     }
 
     pub fn concat(trees: Vec<StringTree>) -> Self {
-        let mut parts = Vec::new();
-        for tree in trees {
-            parts.extend(tree.parts);
-        }
-        StringTree { parts }
+        trees.into_iter().fold(StringTree::new(), Self::join_two)
     }
 
     pub fn join(trees: Vec<StringTree>, separator: String) -> Self {
-        let mut parts = Vec::new();
+        let mut out = StringTree::new();
         for (i, tree) in trees.into_iter().enumerate() {
             if i > 0 {
-                parts.push(separator.clone());
+                out = Self::join_two(out, StringTree::from_string(separator.clone()));
             }
-            parts.extend(tree.parts);
+            out = Self::join_two(out, tree);
         }
-        StringTree { parts }
+        out
+    }
+}
+
+/// Two trees are equal when they hold the same pieces in the same order, as
+/// before (and as Erlang compares iodata): `from_strings(["a", "b"])` is not
+/// `from_string("ab")`; `is_equal` compares the text.
+impl PartialEq for StringTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl std::fmt::Debug for StringTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StringTree").field("parts", &self.parts()).finish()
+    }
+}
+
+/// Dropping a deep tree one node at a time, without recursion.
+impl Drop for StringTree {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        if let Some(node) = self.node.take() {
+            stack.push(node);
+        }
+        while let Some(node) = stack.pop() {
+            if let Ok(Node::Join(mut left, mut right)) = std::rc::Rc::try_unwrap(node) {
+                if let Some(n) = left.node.take() {
+                    stack.push(n);
+                }
+                if let Some(n) = right.node.take() {
+                    stack.push(n);
+                }
+            }
+        }
     }
 }
 
@@ -77,7 +159,7 @@ pub fn from_string(string: String) -> StringTree {
 }
 
 pub fn from_strings(strings: Vec<String>) -> StringTree {
-    StringTree { parts: strings }
+    StringTree::from_parts(strings)
 }
 
 pub fn append(tree: StringTree, suffix: String) -> StringTree {
@@ -158,5 +240,23 @@ mod tree_text_tests {
         assert_eq!(parts, vec!["Hello", "you"]);
         assert!(is_equal(from_string("ab".into()), from_strings(vec!["a".into(), "b".into()])));
         assert_eq!(to_string(reverse(from_string("abc".into()))), "cba");
+    }
+
+    #[test]
+    fn many_appends_stay_fast_and_in_order() {
+        let mut tree = new();
+        for i in 0..200_000 {
+            // Generated code clones the tree it passes on.
+            tree = append(tree.clone(), if i % 2 == 0 { "a".into() } else { "b".into() });
+        }
+        tree = prepend(tree, "<".into());
+        assert_eq!(byte_size(tree.clone()), 200_001);
+        let text = to_string(tree);
+        assert!(text.starts_with("<abab"));
+        assert_eq!(text.len(), 200_001);
+        let joined = join(vec![from_string("x".into()), from_strings(vec!["y".into(), "z".into()])], ", ".into());
+        assert_eq!(to_string(joined.clone()), "x, yz");
+        assert_eq!(format!("{joined:?}"), r#"StringTree { parts: ["x", ", ", "y", "z"] }"#);
+        assert_eq!(concat(vec![new(), from_string("q".into())]), from_string("q".into()));
     }
 }
