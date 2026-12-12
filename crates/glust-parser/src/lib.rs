@@ -630,19 +630,25 @@ mod tests {
         assert!(super::infer_packages_with(&[], &extra).unwrap().is_empty());
     }
 
+    /// The fixtures used to live in `/tmp/opencode/` on the author's
+    /// machine, so these tests failed everywhere else (local patch 0109).
+    fn fixture(path: &str) -> Utf8PathBuf {
+        Utf8PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/")).join(path)
+    }
+
     #[test]
     fn infers_module_without_imports() {
-        let path = Utf8PathBuf::from("/tmp/opencode/glust-pkg/src/util.gleam");
+        let path = fixture("pkg/src/util.gleam");
         let module = super::parse_and_infer(&path).unwrap();
         assert_eq!(module.definitions.functions.len(), 2);
     }
 
     #[test]
     fn infers_package_with_imports() {
-        let root = Utf8PathBuf::from("/tmp/opencode/glust-pkg");
+        let root = fixture("pkg");
         let sources = vec![
-            Utf8PathBuf::from("/tmp/opencode/glust-pkg/src/util.gleam"),
-            Utf8PathBuf::from("/tmp/opencode/glust-pkg/src/main_module.gleam"),
+            fixture("pkg/src/util.gleam"),
+            fixture("pkg/src/main_module.gleam"),
         ];
         let modules = super::infer_package(&sources, &root).unwrap();
         assert_eq!(modules.len(), 2);
@@ -654,15 +660,17 @@ mod tests {
     }
 
     #[test]
-    fn probe_cross_module_shapes() {
-        let root = Utf8PathBuf::from("/tmp/opencode/glust-xmod");
+    fn infers_a_record_type_used_across_modules() {
+        let root = fixture("xmod");
         let sources = vec![
-            Utf8PathBuf::from("/tmp/opencode/glust-xmod/src/point.gleam"),
-            Utf8PathBuf::from("/tmp/opencode/glust-xmod/src/runner.gleam"),
+            fixture("xmod/src/point.gleam"),
+            fixture("xmod/src/runner.gleam"),
         ];
         let modules = super::infer_package(&sources, &root).unwrap();
-        let runner = &modules[1].1;
-        println!("=== runner {:#?}", runner);
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0].0, "point");
+        assert_eq!(modules[1].0, "runner");
+        assert_eq!(modules[1].1.definitions.functions.len(), 2);
     }
 
     #[test]
