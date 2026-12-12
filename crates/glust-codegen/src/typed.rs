@@ -1567,6 +1567,9 @@ fn render_call(
     }
 
     let named_callee = is_named_function(fun);
+    // `rule.check(text)` calls a function kept in a field; Rust reads
+    // `a.b(c)` as a method call, so the field needs parentheses.
+    let field_callee = is_field_access(fun);
     ctx.callee.set(true);
     let fun = expr_to_rust(fun, generics, ctx);
     ctx.callee.set(false);
@@ -1585,7 +1588,11 @@ fn render_call(
     // An immediately-invoked closure (`a |> f(_, ...)` desugars to one) needs
     // parentheses: `(move |x| { ... })(_pipe)`, also when it is the block
     // that clones its captures (`({ let a = a.clone(); move |x| ... })(_pipe)`).
-    let fun = if fun.starts_with('|') || fun.starts_with("move |") || fun.starts_with('{') {
+    let fun = if field_callee
+        || fun.starts_with('|')
+        || fun.starts_with("move |")
+        || fun.starts_with('{')
+    {
         format!("({fun})")
     } else {
         fun
@@ -5109,6 +5116,15 @@ mod tests {
         );
         assert!(code.contains("pub struct Vec {"), "{code}");
         assert!(code.contains("pub fn first_x(ps: std::vec::Vec<Vec>) -> f64"), "{code}");
+    }
+
+    #[test]
+    fn a_function_in_a_field_is_called_through_parentheses() {
+        let code = compile(
+            "pub type Rule {\n  Rule(name: String, check: fn(String) -> Bool)\n}\n\npub fn passes(rule: Rule, text: String) -> Bool {\n  rule.check(text)\n}\n\npub fn first(pair: #(fn(Int) -> Int, Int)) -> Int {\n  pair.0(pair.1)\n}\n",
+        );
+        assert!(code.contains("(rule.check)(text"), "{code}");
+        assert!(code.contains("(pair.0)(pair.1"), "{code}");
     }
 
     #[test]
