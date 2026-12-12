@@ -1367,6 +1367,37 @@ pub(crate) fn escape_string(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// The text a Gleam string literal stands for, with its escapes (kept raw
+/// by gleam-core) decoded: `\n`, `\r`, `\t`, `\f`, `\"`, `\\` and
+/// `\u{..}`. `None` for any other escape.
+pub(crate) fn unescape_string(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'f' => out.push('\u{0C}'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let hex: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn variant_name(expr: &UntypedExpr) -> String {
     match expr {
         UntypedExpr::Int { .. } => "Int",

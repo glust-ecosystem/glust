@@ -3648,8 +3648,10 @@ impl<'a> PatternRender<'a> {
                     prelude.push_str(&format!("let {name} = *__byte_{name} as i64; "));
                 }
                 (BitSegment::Byte, Pattern::Discard { .. }) => items.push("_".to_string()),
-                (BitSegment::Utf8, Pattern::String { value, .. }) if !value.contains('\\') => {
-                    items.extend(value.bytes().map(|b| format!("{b}u8")));
+                (BitSegment::Utf8, Pattern::String { value, .. }) => {
+                    // gleam-core keeps the literal's escapes raw.
+                    let text = crate::unescape_string(value).ok_or_else(unsupported)?;
+                    items.extend(text.bytes().map(|b| format!("{b}u8")));
                 }
                 (BitSegment::Bytes, Pattern::Variable { name, .. }) if i == last => {
                     let name = crate::rust_ident(name);
@@ -5415,6 +5417,15 @@ mod tests {
         assert!(code.contains("[__sb_t_0, __sb_t_1, ..]"), "{code}");
         assert!(code.contains("let t: std::vec::Vec<u8> = vec![*__sb_t_0, *__sb_t_1];"), "{code}");
         assert!(code.contains("encode_utf8"), "{code}");
+    }
+
+    #[test]
+    fn escapes_in_utf8_pattern_segments_are_decoded() {
+        let code = compile(
+            "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<\"\\n\":utf8, _:bytes>> -> 1\n    <<\"\\u{E9}\\\"\":utf8>> -> 2\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("[10u8, ..]"), "{code}");
+        assert!(code.contains("[195u8, 169u8, 34u8]"), "{code}");
     }
 
     #[test]
