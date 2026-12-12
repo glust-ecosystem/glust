@@ -52,3 +52,24 @@ pub fn halve(n: Int, steps: Int) -> Int {
     False -> halve(n / 2, steps + 1)
   }
 }
+
+pub fn piped_count(n: Int, acc: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> acc + 1 |> piped_count(n - 1, _)
+  }
+}
+
+pub fn piped_first(acc: Int, n: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> acc + n |> piped_first(n - 1)
+  }
+}
+
+pub fn piped_steps(items: List(Int), acc: List(Int)) -> List(Int) {
+  case items {
+    [] -> acc
+    [x, ..rest] -> x * 2 |> fn(y) { [y, ..acc] } |> piped_steps(rest, _)
+  }
+}

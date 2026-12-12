@@ -665,17 +665,13 @@ fn collect_tail_call(
             location,
             ..
         } => {
-            if let TypedExpr::Var { constructor, .. } = fun.as_ref() {
-                if let gleam_core::type_::ValueConstructorVariant::ModuleFn {
-                    module: m,
-                    name: n,
-                    ..
-                } = &constructor.variant
-                {
-                    if m.as_str() == module && n.as_str() == function && arguments.len() == arity {
-                        calls.insert(location.start);
-                    }
-                }
+            if is_self_call(fun, arguments.len(), function, module, arity) {
+                calls.insert(location.start);
+            }
+            // `acc |> go(rest, _)` applies the capture `fn(_capture) {
+            // go(rest, _capture) }` to the piped value.
+            if captured_self_call(fun, arguments.len(), function, module, arity).is_some() {
+                calls.insert(location.start);
             }
         }
         TypedExpr::Case { clauses, .. } => {
@@ -686,8 +682,57 @@ fn collect_tail_call(
         TypedExpr::Block { statements, .. } => {
             collect_tail_calls(statements, function, module, arity, calls)
         }
+        // `acc |> go(rest, _)`: the last step of a pipeline is the call; the
+        // earlier steps are `let`s in the block that ends with it.
+        TypedExpr::Pipeline { finally, .. } => {
+            collect_tail_call(finally, function, module, arity, calls)
+        }
         _ => {}
     }
+}
+
+fn is_self_call(fun: &TypedExpr, given: usize, function: &str, module: &str, arity: usize) -> bool {
+    let TypedExpr::Var { constructor, .. } = fun else {
+        return false;
+    };
+    let gleam_core::type_::ValueConstructorVariant::ModuleFn { module: m, name: n, .. } =
+        &constructor.variant
+    else {
+        return false;
+    };
+    m.as_str() == module && n.as_str() == function && given == arity
+}
+
+/// For a capture applied to one value, `fn(_capture) { go(a, _capture) }`
+/// where `go` is the function itself: the capture's parameter name and the
+/// inner call's arguments.
+fn captured_self_call<'a>(
+    fun: &'a TypedExpr,
+    given: usize,
+    function: &str,
+    module: &str,
+    arity: usize,
+) -> Option<(&'a str, &'a [CallArg<TypedExpr>])> {
+    let TypedExpr::Fn {
+        kind: gleam_core::ast::FunctionLiteralKind::Capture { .. },
+        arguments: params,
+        body,
+        ..
+    } = fun
+    else {
+        return None;
+    };
+    if given != 1 || params.len() != 1 || body.len() != 1 {
+        return None;
+    }
+    let Statement::Expression(TypedExpr::Call { fun: inner, arguments, .. }) = body.first() else {
+        return None;
+    };
+    if !is_self_call(inner, arguments.len(), function, module, arity) {
+        return None;
+    }
+    let param = params[0].get_variable_name()?;
+    Some((param.as_str(), arguments.as_slice()))
 }
 
 /// A tail call of the function to itself: compute every argument first
@@ -1260,6 +1305,26 @@ fn expr_code(
             ..
         } => {
             if ctx.tail_calls.borrow().contains(&location.start) {
+                if let TypedExpr::Fn {
+                    kind: gleam_core::ast::FunctionLiteralKind::Capture { .. },
+                    arguments: params,
+                    body,
+                    ..
+                } = fun.as_ref()
+                {
+                    // The capture's own parameter is bound to the piped
+                    // value; the inner call's arguments then read it.
+                    if let (Some(param), Statement::Expression(TypedExpr::Call { arguments: inner, .. })) =
+                        (params.first().and_then(|p| p.get_variable_name()), body.first())
+                    {
+                        let value = render_arg(&arguments[0], generics, ctx)?;
+                        let jump = tail_jump(inner, generics, ctx)?;
+                        return Ok(format!(
+                            "{{ let {} = {value}; {jump} }}",
+                            crate::rust_ident(param)
+                        ));
+                    }
+                }
                 return tail_jump(arguments, generics, ctx);
             }
             render_call(fun, arguments, type_, generics, ctx)
@@ -4921,6 +4986,26 @@ mod tests {
         );
         assert!(code.contains("__bits.extend_from_slice(&(((n) as i64).to_be_bytes())[4..]);"), "{code}");
         assert!(code.contains("__bits.extend_from_slice(&(((n) as i64).to_le_bytes())[..2]);"), "{code}");
+    }
+
+    #[test]
+    fn a_piped_self_tail_call_becomes_a_loop() {
+        let code = compile(
+            "pub fn count(n: Int, acc: Int) -> Int {\n  case n {\n    0 -> acc\n    _ -> acc + 1 |> count(n - 1, _)\n  }\n}\n",
+        );
+        assert!(code.contains("loop {"), "{code}");
+        assert!(code.contains("continue;"), "{code}");
+        assert!(!code.contains("count(n - 1i64"), "{code}");
+    }
+
+    #[test]
+    fn a_self_call_piped_into_its_first_argument_becomes_a_loop() {
+        let code = compile(
+            "pub fn go(acc: Int, n: Int) -> Int {\n  case n {\n    0 -> acc\n    _ -> acc + n |> go(n - 1)\n  }\n}\n",
+        );
+        assert!(code.contains("loop {"), "{code}");
+        assert!(code.contains("continue;"), "{code}");
+        assert!(!code.contains("go(_pipe"), "{code}");
     }
 
     #[test]
