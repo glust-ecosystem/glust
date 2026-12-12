@@ -937,6 +937,24 @@ fn emit_statements(
     ctx: &Context,
 ) -> Result<()> {
     let last = statements.len().saturating_sub(1);
+    // A `let` binds owned values that hide outer pattern borrows of the
+    // same names until the block ends.
+    let mut shadowed = Vec::new();
+    let result = emit_statements_in(out, statements, last, &mut shadowed, generics, ctx);
+    for saved in shadowed.into_iter().rev() {
+        leave_clause(ctx, saved);
+    }
+    result
+}
+
+fn emit_statements_in(
+    out: &mut Emitter,
+    statements: &[TypedStatement],
+    last: usize,
+    shadowed: &mut Vec<Vec<(String, bool)>>,
+    generics: &mut HashMap<u64, String>,
+    ctx: &Context,
+) -> Result<()> {
     for (i, statement) in statements.iter().enumerate() {
         match statement {
             Statement::Expression(expr) => {
@@ -978,6 +996,7 @@ fn emit_statements(
                     if !unbox.is_empty() {
                         out.push_line(unbox);
                     }
+                    shadowed.push(enter_clause(ctx, &[(&assignment.pattern, false)]));
                 }
             }
             Statement::Use(use_) => {
@@ -1055,12 +1074,9 @@ fn emit_assert(
 
     // A list pattern matches a `Vec` via slice patterns, which require a
     // borrowed subject; its bindings are then references.
-    let mut borrowed = Vec::new();
-    collect_list_bindings(&assignment.pattern, &mut borrowed);
+    // Its other bindings are owned and hide outer borrows of their names.
     let borrow_subject = is_list_pattern(&assignment.pattern);
-    for name in &borrowed {
-        ctx.borrowed_bindings.borrow_mut().insert(name.clone());
-    }
+    let saved = enter_clause(ctx, &[(&assignment.pattern, borrow_subject)]);
 
     let pattern = renderer.render_top(&assignment.pattern, borrow_subject)?;
     let string_guard = renderer.guard_with(None);
@@ -1091,10 +1107,9 @@ fn emit_assert(
             out.push_line(subject);
             out.push_line("}");
         }
-        for name in &borrowed {
-            ctx.borrowed_bindings.borrow_mut().remove(name);
-        }
-        return emit_statements(out, rest, generics, ctx);
+        let result = emit_statements(out, rest, generics, ctx);
+        leave_clause(ctx, saved);
+        return result;
     }
 
     // Refutable patterns: `match` on the value, panicking on failure.
@@ -1109,7 +1124,10 @@ fn emit_assert(
             out.push_line(format!("{pattern}{guard} => {{}},"));
         } else {
             let mut body = Emitter::new();
-            emit_statements(&mut body, rest, generics, ctx)?;
+            if let Err(error) = emit_statements(&mut body, rest, generics, ctx) {
+                leave_clause(ctx, saved);
+                return Err(error);
+            }
             let body = renderer.wrap(body.finish_inline());
             let mut arm = Emitter::new();
             arm.push_line(format!("{pattern}{guard} => {{"));
@@ -1125,9 +1143,7 @@ fn emit_assert(
         out.push_line("}");
     }
 
-    for name in &borrowed {
-        ctx.borrowed_bindings.borrow_mut().remove(name);
-    }
+    leave_clause(ctx, saved);
     Ok(())
 }
 
@@ -5500,6 +5516,17 @@ mod tests {
             "pub fn f(xs: List(Int)) -> Int {\n  case xs {\n    [n] -> apply(n, fn(n) { apply(1, fn(m) { m + n }) })\n    _ -> 0\n  }\n}\n\nfn apply(x: Int, f: fn(Int) -> Int) -> Int {\n  f(x)\n}\n",
         );
         assert!(!code.contains("let n = *(n);"), "{code}");
+    }
+
+    #[test]
+    fn a_let_hides_a_pattern_borrow_of_the_same_name() {
+        // `a` is a slice-pattern reference, then an owned Int from `let`
+        // (plain and with a tuple pattern). Closures capture the Int.
+        let code = compile(
+            "pub fn f(xs: List(Int)) -> Int {\n  case xs {\n    [a, b] -> {\n      let a = a * 10\n      let #(b, c) = #(b + 1, 2)\n      apply(1, fn(m) { m + a + b + c })\n    }\n    _ -> 0\n  }\n}\n\nfn apply(x: Int, f: fn(Int) -> Int) -> Int {\n  f(x)\n}\n",
+        );
+        assert!(!code.contains("let a = *(a);"), "{code}");
+        assert!(!code.contains("let b = *(b);"), "{code}");
     }
 
     #[test]
