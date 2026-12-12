@@ -1327,7 +1327,11 @@ fn expr_code(
                 }
                 return tail_jump(arguments, generics, ctx);
             }
-            render_call(fun, arguments, type_, generics, ctx)
+            let call = render_call(fun, arguments, type_, generics, ctx)?;
+            Ok(match free_call_type(type_, generics, ctx) {
+                Some(ty) => format!("std::convert::identity::<{ty}>({call})"),
+                None => call,
+            })
         }
         TypedExpr::BinOp {
             operator,
@@ -2168,6 +2172,35 @@ fn match_subject(code: &str) -> String {
         }
     }
     code.to_string()
+}
+
+/// The Rust type to name a call's result with, when the result's type has
+/// a part nothing fixes: `dict.is_empty(dict.new())` leaves the key and
+/// value free, and Rust cannot infer them. The free parts become `()`, as
+/// for `None` and `[]`. Function types are left alone, since a closure is
+/// not a `fn` pointer.
+fn free_call_type(type_: &Type, generics: &HashMap<u64, String>, ctx: &Context) -> Option<String> {
+    if mentions_function(type_) {
+        return None;
+    }
+    let mut known = generics.clone();
+    default_unbound_to_unit(type_, &mut known);
+    if known.len() == generics.len() {
+        return None;
+    }
+    rust_type_params(type_, &known, &ctx.current_module, ctx).ok()
+}
+
+fn mentions_function(type_: &Type) -> bool {
+    match type_ {
+        Type::Fn { .. } => true,
+        Type::Named { arguments, .. } => arguments.iter().any(|a| mentions_function(a)),
+        Type::Tuple { elements, .. } => elements.iter().any(|e| mentions_function(e)),
+        Type::Var { type_ } => match &*type_.borrow() {
+            TypeVar::Link { type_ } => mentions_function(type_),
+            _ => false,
+        },
+    }
 }
 
 /// `None` whose element type nothing fixes, as in
@@ -5006,6 +5039,14 @@ mod tests {
         assert!(code.contains("loop {"), "{code}");
         assert!(code.contains("continue;"), "{code}");
         assert!(!code.contains("go(_pipe"), "{code}");
+    }
+
+    #[test]
+    fn a_call_whose_result_type_is_free_is_named() {
+        let code = compile(
+            "fn fresh() -> Result(a, b) {\n  todo\n}\n\nfn known(r: Result(a, b)) -> Bool {\n  case r {\n    Ok(_) -> True\n    Error(_) -> False\n  }\n}\n\npub fn f() -> Bool {\n  known(fresh())\n}\n",
+        );
+        assert!(code.contains("std::convert::identity::<Result<(), ()>>(fresh())"), "{code}");
     }
 
     #[test]

@@ -33,3 +33,8 @@ pub fn facts(a: Set(Int)) -> Bool {
 pub fn visit(a: Set(Int)) -> Nil {
   set.each(a, fn(x) { x })
 }
+
+// Nothing fixes the key, value or member types here (patch 0074).
+pub fn nothing_yet() -> Bool {
+  dict.is_empty(dict.new()) && set.is_empty(set.new()) && dict.size(dict.from_list([])) == 0
+}
