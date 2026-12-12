@@ -1115,6 +1115,8 @@ fn expr_code(
                     format!("crate::{}::{}", rust_module_name(module), crate::rust_ident(constant))
                 };
                 Ok(constant_use(path, literal))
+            } else if let Some(code) = narrowed_constant(name, constructor, ctx) {
+                Ok(code)
             } else if ctx.captured_bindings.borrow().contains(name.as_str())
                 && !type_is_copy(&constructor.type_)
             {
@@ -5050,6 +5052,16 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_matched_by_a_pattern_is_still_the_constant() {
+        let code = compile(
+            "pub type Scene {\n  Scene(title: String, words: Int)\n}\n\nconst opening = Scene(title: \"Dawn\", words: 120)\n\npub fn f() -> Int {\n  let Scene(title: _, ..) = opening\n  opening.words\n}\n\npub fn g() -> String {\n  case opening {\n    Scene(words:, ..) if words > 0 -> opening.title\n    _ -> \"\"\n  }\n}\n",
+        );
+        assert!(code.contains("opening().words"), "{code}");
+        assert!(code.contains("opening().title"), "{code}");
+        assert!(!code.contains("opening.words") && !code.contains("opening.title"), "{code}");
+    }
+
+    #[test]
     fn list_tail_pattern_is_a_slice_binding() {
         let code = compile(
             "pub fn sum(xs: List(Int)) -> Int {\n  case xs {\n    [] -> 0\n    [x, ..rest] -> x + sum(rest)\n  }\n}\n",
@@ -5230,6 +5242,41 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
     }
     out.push_str("__bits }");
     out
+}
+
+/// A module constant that Gleam's variant inference turned into a local
+/// variable. After `let Scene(title:, ..) = opening` (or a `case` on
+/// `opening`), the Gleam typer puts `opening` back in scope as a local with
+/// a generated origin, so that later uses know its variant. Rust still has
+/// the constant (`fn opening() -> Scene` for one holding heap values), so
+/// such a use is rendered as the constant again: `opening()`.
+fn narrowed_constant(
+    name: &str,
+    constructor: &gleam_core::type_::ValueConstructor,
+    ctx: &Context,
+) -> Option<String> {
+    use gleam_core::type_::error::VariableSyntax;
+    use gleam_core::type_::ValueConstructorVariant;
+    let ValueConstructorVariant::LocalVariable { origin, .. } = &constructor.variant else {
+        return None;
+    };
+    if origin.syntax != VariableSyntax::Generated {
+        return None;
+    }
+    let (module, value) = match ctx.unqualified_values.get(name) {
+        Some((module, value)) => (module.as_str(), value.as_str()),
+        None => (ctx.current_module.as_str(), name),
+    };
+    let found = ctx.interfaces.get(module)?.values.get(value)?;
+    let ValueConstructorVariant::ModuleConstant { literal, .. } = &found.variant else {
+        return None;
+    };
+    let path = if module == ctx.current_module {
+        var_to_rust(name, ctx)
+    } else {
+        format!("crate::{}::{}", rust_module_name(module), crate::rust_ident(value))
+    };
+    Some(constant_use(path, literal))
 }
 
 /// The Rust path of a record constructor used by its bare name, such as

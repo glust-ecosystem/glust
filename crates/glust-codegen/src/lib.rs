@@ -82,6 +82,11 @@ pub(crate) struct Context {
     /// (`src/app.gleam`) and the byte offset where each of its lines starts.
     pub(crate) echo_file: String,
     pub(crate) line_starts: Vec<u32>,
+    /// Values imported by name (`import config.{limit as max}`): the name
+    /// used here, mapped to the module and the value's own name. Used to
+    /// find a constant again after Gleam's variant inference has turned it
+    /// into a local variable (see `typed::narrowed_constant`).
+    pub(crate) unqualified_values: HashMap<String, (String, String)>,
 }
 
 /// How a constructor must be rendered in expressions and patterns.
@@ -118,6 +123,7 @@ impl Context {
             tail_calls: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
+            unqualified_values: HashMap::new(),
         };
 
         for targeted in &module.definitions {
@@ -163,11 +169,18 @@ impl Context {
             tail_calls: std::cell::RefCell::new(HashSet::new()),
             echo_file: String::new(),
             line_starts: Vec::new(),
+            unqualified_values: HashMap::new(),
         };
 
         for import in imports {
             if let Some(name) = import.used_name() {
                 ctx.modules.insert(name.to_string());
+            }
+            for value in &import.unqualified_values {
+                ctx.unqualified_values.insert(
+                    value.used_name().to_string(),
+                    (import.module.to_string(), value.name.to_string()),
+                );
             }
         }
 
