@@ -245,7 +245,12 @@ fn generate_custom_type(
         out.push_line("#[allow(unpredictable_function_pointer_comparisons)]");
     }
 
-    let params = typed_params(&ty.typed_parameters);
+    // Phantom parameters are dropped (see `phantom_parameters`).
+    let kept = kept_arguments(current_module, &ty.name, &ty.typed_parameters, ctx)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let params = typed_params(&kept);
     // A field that leads back to this type is a `Box` (see
     // `constructor_boxing`).
     let boxed = |constructor: &gleam_core::ast::RecordConstructor<Arc<Type>>, index: usize, rust: String| {
@@ -261,7 +266,7 @@ fn generate_custom_type(
     let generic = if params.is_empty() {
         String::new()
     } else {
-        format!("<{}>", ordered_params(&ty.typed_parameters, &params).join(", "))
+        format!("<{}>", ordered_params(&kept, &params).join(", "))
     };
 
     // `type User { User(id: Int, name: String) }` → a Rust struct.
@@ -475,7 +480,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     // Generic type variables are renamed `T`, `U`, ... in order of first
     // appearance in the signature, and every function that mentions them must
     // declare them: `pub fn identity<T>(x: T) -> T`.
-    let signature_ids = collect_signature_ids(function);
+    let signature_ids = collect_signature_ids(function, ctx);
     let mut generics = HashMap::new();
     let generic_names = signature_ids
         .iter()
@@ -771,30 +776,38 @@ fn tail_jump(
 
 /// Collect the generic type-variable ids mentioned in a function's signature,
 /// in deterministic (traversal) order.
-fn collect_signature_ids(function: &TypedFunction) -> Vec<u64> {
+fn collect_signature_ids(function: &TypedFunction, ctx: &Context) -> Vec<u64> {
     let mut ids = Vec::new();
     for arg in &function.arguments {
-        collect_type_ids(&arg.type_, &mut ids);
+        collect_type_ids(&arg.type_, &mut ids, ctx, &mut Vec::new());
     }
-    collect_type_ids(&function.return_type, &mut ids);
+    collect_type_ids(&function.return_type, &mut ids, ctx, &mut Vec::new());
     ids
 }
 
 /// Push the generic/unbound type-variable ids in `ty` onto `ids` (no dupes).
-fn collect_type_ids(ty: &Type, ids: &mut Vec<u64>) {
+/// The arguments of a custom type's phantom parameters are left out, because
+/// the Rust type drops them (see [`phantom_parameters`]). `seen` holds the
+/// types already being looked at, with their assumed answer.
+fn collect_type_ids(ty: &Type, ids: &mut Vec<u64>, ctx: &Context, seen: &mut Assumed) {
     match ty {
-        Type::Named { arguments, .. } => {
-            for argument in arguments {
-                collect_type_ids(argument, ids);
+        Type::Named {
+            module,
+            name,
+            arguments,
+            ..
+        } => {
+            for argument in kept_arguments_seen(module, name, arguments, ctx, seen) {
+                collect_type_ids(argument, ids, ctx, seen);
             }
         }
         Type::Fn {
             arguments, return_, ..
         } => {
             for argument in arguments {
-                collect_type_ids(argument, ids);
+                collect_type_ids(argument, ids, ctx, seen);
             }
-            collect_type_ids(return_, ids);
+            collect_type_ids(return_, ids, ctx, seen);
         }
         Type::Var { type_ } => match &*type_.borrow() {
             TypeVar::Generic { id } | TypeVar::Unbound { id } => {
@@ -802,14 +815,89 @@ fn collect_type_ids(ty: &Type, ids: &mut Vec<u64>) {
                     ids.push(*id);
                 }
             }
-            TypeVar::Link { type_ } => collect_type_ids(type_, ids),
+            TypeVar::Link { type_ } => collect_type_ids(type_, ids, ctx, seen),
         },
         Type::Tuple { elements, .. } => {
             for element in elements {
-                collect_type_ids(element, ids);
+                collect_type_ids(element, ids, ctx, seen);
             }
         }
     }
+}
+
+/// Which type parameters of the custom type `module.name` are phantom: used
+/// by no field of any variant, as `stage` in
+/// `type Text(stage) { Text(body: String) }`. Rust rejects a type parameter
+/// that no field uses (E0392), and Gleam's typer has already checked every
+/// use of it, so the Rust type drops it: `Text(Draft)` is `Text`. An empty
+/// result means none is phantom (also for a type with no variants, such as
+/// an external one).
+fn phantom_parameters(module: &str, name: &str, ctx: &Context, seen: &mut Assumed) -> Vec<bool> {
+    let Some(constructors) = ctx
+        .interfaces
+        .get(module)
+        .and_then(|interface| interface.types_value_constructors.get(name))
+    else {
+        return Vec::new();
+    };
+    if constructors.variants.is_empty() || constructors.type_parameters_ids.is_empty() {
+        return Vec::new();
+    }
+    let key = (module.to_string(), name.to_string());
+    if let Some((_, mask)) = seen.iter().find(|(k, _)| *k == key) {
+        return mask.clone();
+    }
+    // A type that refers to itself (`type P(a) { P(next: Option(P(a))) }`)
+    // is worked out by starting from "every parameter is phantom" and
+    // keeping each parameter some field then uses, until nothing changes.
+    // A parameter used only by the type's own recursive fields stays
+    // phantom, as Rust requires.
+    let mut mask = vec![true; constructors.type_parameters_ids.len()];
+    loop {
+        seen.push((key.clone(), mask.clone()));
+        let mut used = Vec::new();
+        for variant in &constructors.variants {
+            for field in &variant.parameters {
+                collect_type_ids(&field.type_, &mut used, ctx, seen);
+            }
+        }
+        seen.pop();
+        let next: Vec<bool> = constructors
+            .type_parameters_ids
+            .iter()
+            .map(|id| !used.contains(id))
+            .collect();
+        if next == mask {
+            return mask;
+        }
+        mask = next;
+    }
+}
+
+/// The custom types whose phantom parameters are being worked out, with the
+/// answer assumed for each so far (see [`phantom_parameters`]).
+type Assumed = Vec<((String, String), Vec<bool>)>;
+
+/// The type arguments of `module.name` that its Rust type keeps: all but
+/// those in phantom positions (see [`phantom_parameters`]).
+fn kept_arguments<'a>(module: &str, name: &str, arguments: &'a [Arc<Type>], ctx: &Context) -> Vec<&'a Arc<Type>> {
+    kept_arguments_seen(module, name, arguments, ctx, &mut Vec::new())
+}
+
+fn kept_arguments_seen<'a>(
+    module: &str,
+    name: &str,
+    arguments: &'a [Arc<Type>],
+    ctx: &Context,
+    seen: &mut Assumed,
+) -> Vec<&'a Arc<Type>> {
+    let phantom = phantom_parameters(module, name, ctx, seen);
+    arguments
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !phantom.get(*i).copied().unwrap_or(false))
+        .map(|(_, argument)| argument)
+        .collect()
 }
 
 fn emit_statements(
@@ -2017,7 +2105,7 @@ fn inspect_code(
                         format!("crate::{}::__inspect_{n}", rust_module_name(m))
                     };
                     let mut call = format!("{path}({value}");
-                    for type_argument in arguments.iter() {
+                    for type_argument in kept_arguments(m, n, arguments, ctx) {
                         let text = inner(&x, type_argument)?;
                         call.push_str(&format!(", &|{x}| {text}"));
                     }
@@ -2050,8 +2138,12 @@ fn generate_inspect_function(
     ctx: &Context,
 ) -> Result<()> {
     let current_module = ctx.current_module.as_str();
-    let params = typed_params(&ty.typed_parameters);
-    let letters = ordered_params(&ty.typed_parameters, &params);
+    let kept = kept_arguments(current_module, &ty.name, &ty.typed_parameters, ctx)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let params = typed_params(&kept);
+    let letters = ordered_params(&kept, &params);
     let inspectors: HashMap<u64, String> = params
         .iter()
         .map(|(id, letter)| (*id, format!("__i_{letter}")))
@@ -4191,11 +4283,12 @@ fn rust_type(
                 // `mod` items are named in the generated `main.rs`.
                 (other, _) => {
                     let rust_module = rust_module_name(module);
+                    let arguments = kept_arguments(module, name, arguments, ctx);
                     return if arguments.is_empty() {
                         Ok(format!("crate::{rust_module}::{other}"))
                     } else {
                         let args = arguments
-                            .iter()
+                            .into_iter()
                             .map(|a| rust_type(a, generics, false, current_module, ctx))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(format!(
@@ -4205,11 +4298,12 @@ fn rust_type(
                     };
                 }
             };
+            let arguments = kept_arguments(module, name, arguments, ctx);
             if arguments.is_empty() {
                 Ok(base.to_string())
             } else {
                 let args = arguments
-                    .iter()
+                    .into_iter()
                     .map(|a| rust_type(a, generics, false, current_module, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{base}<{}>", args.join(", ")))
@@ -4353,11 +4447,12 @@ fn rust_type_params(
                 (other, _) if module.as_str() == current_module => other,
                 (other, _) => {
                     let rust_module = rust_module_name(module);
+                    let arguments = kept_arguments(module, name, arguments, ctx);
                     return if arguments.is_empty() {
                         Ok(format!("crate::{rust_module}::{other}"))
                     } else {
                         let args = arguments
-                            .iter()
+                            .into_iter()
                             .map(|a| rust_type_params(a, generics, current_module, ctx))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(format!(
@@ -4367,11 +4462,12 @@ fn rust_type_params(
                     };
                 }
             };
+            let arguments = kept_arguments(module, name, arguments, ctx);
             if arguments.is_empty() {
                 Ok(base.to_string())
             } else {
                 let args = arguments
-                    .iter()
+                    .into_iter()
                     .map(|a| rust_type_params(a, generics, current_module, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{base}<{}>", args.join(", ")))
@@ -5160,6 +5256,27 @@ mod tests {
         );
         assert!(code.contains("let __echo = names.clone();"), "{code}");
         assert!(code.contains("let __echo = pair.0.clone();"), "{code}");
+    }
+
+    #[test]
+    fn phantom_type_parameters_are_dropped() {
+        let code = compile(
+            "pub type Draft\n\npub type Text(stage) {\n  Text(body: String)\n}\n\npub type Id(kind, extra) {\n  Id(value: Int, extra: extra)\n}\n\npub fn draft(body: String) -> Text(Draft) {\n  Text(body)\n}\n\npub fn body(text: Text(stage)) -> String {\n  text.body\n}\n\npub fn id(i: Id(Draft, Int)) -> Id(Draft, Int) {\n  i\n}\n",
+        );
+        assert!(code.contains("pub struct Text {"), "{code}");
+        assert!(code.contains("pub struct Id<T> {"), "{code}");
+        assert!(code.contains("-> Text {"), "{code}");
+        assert!(code.contains("pub fn body(text: Text) -> String"), "{code}");
+        assert!(code.contains("pub fn id(i: Id<i64>) -> Id<i64>"), "{code}");
+    }
+
+    #[test]
+    fn a_parameter_used_only_by_its_own_type_is_phantom() {
+        let code = compile(
+            "pub type Chain(a) {\n  Chain(n: Int, next: Result(Chain(a), Nil))\n}\n\npub type Swapped(a, c) {\n  Swapped(value: a, next: Result(Swapped(c, a), Nil))\n}\n",
+        );
+        assert!(code.contains("pub struct Chain {"), "{code}");
+        assert!(code.contains("pub struct Swapped<T, U> {"), "{code}");
     }
 
     #[test]
