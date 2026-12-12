@@ -158,6 +158,46 @@ fn an_int_overflow_stops_a_release_build_too() {
     assert!(stderr.contains("overflow"), "{stderr}");
 }
 
+/// Gleam on Erlang has no infinite Float: `1.0e308 *. 10.0` raises
+/// `badarith`. Rust gives `inf`, and the program used to print "inf" and
+/// carry on. It must stop instead.
+#[test]
+fn a_float_overflow_stops_the_program() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/float\nimport gleam/io\n\npub fn main() {\n  let assert Ok(huge) = float.parse(\"1.0e308\")\n  io.println(float.to_string(huge *. 10.0))\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    // A debug `glust build` only checks; build the binary as the compat
+    // suite does.
+    let cargo = Command::new("cargo")
+        .args(["build", "-q"])
+        .current_dir(work.path().join("build"))
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .output()
+        .expect("run cargo");
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    let run = Command::new(work.path().join("target/debug/testing"))
+        .output()
+        .expect("run the program");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stdout.contains("inf"), "printed: {stdout}");
+    assert!(!run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("float overflow"), "{stderr}");
+}
+
 /// A program Gleam rejects must not build. The untyped fallback used to
 /// take over after a type error, built this program (it ignores labels)
 /// and left Gleam's error in a log line.

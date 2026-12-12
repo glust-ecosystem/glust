@@ -5144,7 +5144,7 @@ mod tests {
         );
         assert!(code.contains("if __d == 0 { 0 } else { __n.wrapping_div(__d) }"), "{code}");
         assert!(code.contains("if __d == 0 { 0 } else { __n.wrapping_rem(__d) }"), "{code}");
-        assert!(code.contains("if __d == 0.0 { 0.0 } else { __n / __d }"), "{code}");
+        assert!(code.contains("if __d == 0.0 { 0.0 } else { { let __f: f64 = __n / __d;"), "{code}");
         // A literal divisor that is not 0 or -1 needs no check.
         assert!(code.contains("a / 2i64"), "{code}");
     }

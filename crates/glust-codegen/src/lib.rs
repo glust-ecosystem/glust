@@ -802,10 +802,25 @@ pub(crate) fn binop_code(operator: &BinOp, left: &str, right: &str) -> String {
         }
         BinOp::DivFloat if !safe_float_divisor() => format!(
             "{{ let (__n, __d): (f64, f64) = ({left}, {right}); \
-             if __d == 0.0 {{ 0.0 }} else {{ __n / __d }} }}"
+             if __d == 0.0 {{ 0.0 }} else {{ {} }} }}",
+            finite_float("__n / __d")
         ),
+        BinOp::AddFloat | BinOp::SubFloat | BinOp::MultFloat | BinOp::DivFloat => {
+            finite_float(&format!("{left} {} {right}", binop_symbol(operator)))
+        }
         _ => format!("{left} {} {right}", binop_symbol(operator)),
     }
+}
+
+/// Gleam on Erlang has no infinite Float: an arithmetic result too large
+/// to represent raises `badarith`. Rust gives `inf` and goes on, so the
+/// program would print `inf` or a wrong number. Stop instead, as Erlang
+/// does. Finite operands never give NaN with these four operators.
+fn finite_float(code: &str) -> String {
+    format!(
+        "{{ let __f: f64 = {code}; \
+         if __f.is_finite() {{ __f }} else {{ panic!(\"float overflow: the result is too large for a Float\") }} }}"
+    )
 }
 
 pub(crate) fn binop_symbol(operator: &BinOp) -> &'static str {
@@ -1633,7 +1648,7 @@ pub fn area(shape: Shape) -> Float {
         .unwrap();
         assert_eq!(
             code,
-            "pub enum Shape {\n    Circle(f64),\n    Rectangle(f64, f64),\n}\n\npub fn area(\n    shape: Shape\n) -> f64 {\n    match shape {\n        Shape::Circle(radius) => 3.14 * radius,\n        Shape::Rectangle(w, h) => w * h,\n    }\n}\n"
+            "pub enum Shape {\n    Circle(f64),\n    Rectangle(f64, f64),\n}\n\npub fn area(\n    shape: Shape\n) -> f64 {\n    match shape {\n        Shape::Circle(radius) => { let __f: f64 = 3.14 * radius; if __f.is_finite() { __f } else { panic!(\"float overflow: the result is too large for a Float\") } },\n        Shape::Rectangle(w, h) => { let __f: f64 = w * h; if __f.is_finite() { __f } else { panic!(\"float overflow: the result is too large for a Float\") } },\n    }\n}\n"
         );
     }
 
