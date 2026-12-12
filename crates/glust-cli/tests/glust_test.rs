@@ -635,3 +635,26 @@ fn only_src_test_and_dev_belong_to_a_package() {
     );
     assert!(stdout.contains("1 passed, 0 failed"), "{stdout}");
 }
+
+/// `glust build` without `--release` only type-checks the generated Rust
+/// (`cargo check`) and makes no binary. It used to log "running `cargo
+/// debug`" and "build succeeded (debug)", which read as if a debug binary
+/// had been built, so an old binary was run by mistake.
+#[test]
+fn a_debug_build_says_it_only_checks() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    // The log goes to standard output.
+    let log = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("running `cargo check`"), "{log}");
+    assert!(log.contains("no binary was built"), "{log}");
+    assert!(!log.contains("cargo debug"), "{log}");
+}

@@ -25,12 +25,13 @@ enum Commands {
         /// Path to the .gleam file
         path: PathBuf,
     },
-    /// Build the Gleam package to native code
+    /// Compile the Gleam package to Rust and check it; with --release,
+    /// build a native binary
     Build {
         /// Path to the project directory (default: current directory)
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Build in release mode
+        /// Build a release binary (without it, `cargo check` only)
         #[arg(long)]
         release: bool,
     },
@@ -351,9 +352,15 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
         fs::write(src_dir.join("main.rs"), entry).context("write binary entrypoint")?;
     }
 
-    // Build.
-    let profile = if release { "release" } else { "debug" };
-    info!("running `cargo {profile}` in {}", build_dir.as_str());
+    // Build. Without --release this only type-checks the generated Rust
+    // (`cargo check`, fast) and makes no binary; the log says so, because
+    // "debug" used to read as if a debug binary had been built.
+    let profile = if release { "release" } else { "check" };
+    info!(
+        "running `cargo {}` in {}",
+        if release { "build --release" } else { "check" },
+        build_dir.as_str()
+    );
     let status = std::process::Command::new("cargo")
         .arg(if release { "build" } else { "check" })
         .arg(if release { "--release" } else { "--quiet" })
@@ -364,10 +371,14 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     if !status.success() {
         bail!("cargo {profile} failed");
     }
-    info!(
-        "build succeeded ({profile}); project generated at {}",
-        build_dir.as_str()
-    );
+    if release {
+        info!("build succeeded (release); project generated at {}", build_dir.as_str());
+    } else {
+        info!(
+            "check succeeded; no binary was built (use --release, or run `cargo build` in {})",
+            build_dir.as_str()
+        );
+    }
     Ok(())
 }
 
