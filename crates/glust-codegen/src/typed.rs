@@ -940,7 +940,7 @@ fn emit_statements(
     for (i, statement) in statements.iter().enumerate() {
         match statement {
             Statement::Expression(expr) => {
-                if i != last && expr.type_().is_result() {
+                if i != last && holds_result(&expr.type_()) {
                     ctx.discards_result.set(true);
                 }
                 let code = match ctx.block_start.get() {
@@ -4319,6 +4319,18 @@ fn returned_function(ty: &Type) -> Option<Arc<Type>> {
     }
 }
 
+/// Whether a value of this type is a `Result` or a tuple holding one, at
+/// any depth. rustc's `unused_must_use` looks inside tuples, so a discarded
+/// `#(int.parse(a), int.parse(b))` warned once per element, where Gleam
+/// says nothing (it warns only for a bare `Result`, see 0086).
+fn holds_result(ty: &Arc<Type>) -> bool {
+    let ty = resolved_type(ty);
+    match &*ty {
+        Type::Tuple { elements, .. } => elements.iter().any(holds_result),
+        _ => ty.is_result(),
+    }
+}
+
 /// Follow type variable links to the type they stand for.
 fn resolved_type(ty: &Arc<Type>) -> Arc<Type> {
     if let Type::Var { type_ } = &**ty {
@@ -5458,6 +5470,15 @@ mod tests {
         assert!(code.contains("Wrapped::None =>"), "{code}");
         assert!(code.contains("Wrapped::Error(text"), "{code}");
         assert!(!code.contains("Err("), "{code}");
+    }
+
+    #[test]
+    fn a_discarded_tuple_of_results_gets_no_rustc_warning() {
+        let code = compile(
+            "fn check(x: Int) -> Result(Int, Nil) {\n  case x > 0 {\n    True -> Ok(x)\n    False -> Error(Nil)\n  }\n}\n\npub fn main() -> Int {\n  #(check(1), #(2, check(3)))\n  4\n}\n\npub fn plain() -> Int {\n  #(1, 2)\n  3\n}\n",
+        );
+        assert!(code.contains("#[allow(unused_must_use)]\npub fn main"), "{code}");
+        assert!(!code.contains("#[allow(unused_must_use)]\npub fn plain"), "{code}");
     }
 
     #[test]
