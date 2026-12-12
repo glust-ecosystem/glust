@@ -198,6 +198,30 @@ fn a_float_overflow_stops_the_program() {
     assert!(stderr.contains("float overflow"), "{stderr}");
 }
 
+/// Gleam ignores what `main` returns. A `main` that returns a `Result`
+/// gave rustc's "unused `Result`" warning in the generated `main.rs`,
+/// where Gleam is silent.
+#[test]
+fn a_main_that_returns_a_result_builds_without_warnings() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    std::fs::write(
+        project.join("src/testing.gleam"),
+        "import gleam/io\n\npub fn main() -> Result(Int, Nil) {\n  io.println(\"hi\")\n  Ok(1)\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("CARGO_TARGET_DIR", work.path().join("target"))
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("warning: unused"), "{stderr}");
+}
+
 /// A program Gleam rejects must not build. The untyped fallback used to
 /// take over after a type error, built this program (it ignores labels)
 /// and left Gleam's error in a log line.

@@ -340,9 +340,11 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
     if let Some(main_module) = main_module {
         // Gleam loops by recursion, and the generated Rust has no tail-call
         // elimination, so `main` runs on a thread with a large stack (address
-        // space is reserved, not committed, until used).
+        // space is reserved, not committed, until used). Gleam ignores what
+        // `main` returns, so the value is dropped with `let _` (a `Result`
+        // would otherwise give rustc's unused-result warning).
         let entry = format!(
-            "fn main() {{\n    let child = std::thread::Builder::new()\n        .stack_size(1 << 30)\n        .spawn(|| {{ {name}::{main_module}::main(); }})\n        .expect(\"spawn main thread\");\n    if child.join().is_err() {{\n        std::process::exit(101);\n    }}\n}}\n"
+            "fn main() {{\n    let child = std::thread::Builder::new()\n        .stack_size(1 << 30)\n        .spawn(|| {{ let _ = {name}::{main_module}::main(); }})\n        .expect(\"spawn main thread\");\n    if child.join().is_err() {{\n        std::process::exit(101);\n    }}\n}}\n"
         );
         fs::write(src_dir.join("main.rs"), entry).context("write binary entrypoint")?;
     }
