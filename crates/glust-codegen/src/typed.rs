@@ -579,6 +579,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     // The body comes first: it decides whether the parameters must be
     // `'static` (a `case` of function type, see `fn_case`).
     let outer_dyn_fn = ctx.uses_dyn_fn.replace(false);
+    let outer_discards = ctx.discards_result.replace(false);
     let params = function
         .arguments
         .iter()
@@ -602,6 +603,7 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     let emitted = emit_statements(&mut body, &function.body, &mut generics, ctx);
     ctx.tail_calls.replace(outer_tail_calls);
     let with_static = ctx.uses_dyn_fn.replace(outer_dyn_fn);
+    let discards_result = ctx.discards_result.replace(outer_discards);
     ctx.function_params.replace(outer_params);
     let generic_decl = declare(with_static);
     emitted?;
@@ -618,6 +620,10 @@ fn generate_function(out: &mut Emitter, function: &TypedFunction, ctx: &Context)
     };
     if loops {
         out.push_line("#[allow(unused_mut, unused_variables)]");
+    }
+    if discards_result {
+        // Gleam has already warned about the unused `Result`.
+        out.push_line("#[allow(unused_must_use)]");
     }
     out.push_line(format!(
         "{publicity}fn {name}{generic_decl}({}) -> {return_ty} {{",
@@ -910,6 +916,9 @@ fn emit_statements(
     for (i, statement) in statements.iter().enumerate() {
         match statement {
             Statement::Expression(expr) => {
+                if i != last && expr.type_().is_result() {
+                    ctx.discards_result.set(true);
+                }
                 let code = match ctx.block_start.get() {
                     Some(start) if i == last => block_result(expr, start, generics, ctx)?,
                     _ => expr_to_rust(expr, generics, ctx)?,
@@ -5290,6 +5299,16 @@ mod tests {
         );
         assert!(code.contains(r#""one\ntwo\u{0C}".to_string()"#), "{code}");
         assert!(code.contains(r#"panic!("assertion failed: {}", "need {n} 100%")"#), "{code}");
+    }
+
+    #[test]
+    fn an_unused_result_is_warned_about_once() {
+        let code = compile(
+            "fn check(x: Int) -> Result(Int, Nil) {\n  case x > 0 {\n    True -> Ok(x)\n    False -> Error(Nil)\n  }\n}\n\npub fn main() -> Int {\n  check(1)\n  let f = fn() {\n    check(2)\n    3\n  }\n  f()\n}\n\npub fn last() -> Result(Int, Nil) {\n  check(4)\n}\n",
+        );
+        assert!(code.contains("#[allow(unused_must_use)]\npub fn main"), "{code}");
+        assert!(!code.contains("#[allow(unused_must_use)]\nfn check"), "{code}");
+        assert!(!code.contains("#[allow(unused_must_use)]\npub fn last"), "{code}");
     }
 
     #[test]

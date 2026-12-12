@@ -65,6 +65,10 @@ pub(crate) struct Context {
     /// type, whose arms are `Rc<dyn Fn>`; its type parameters are then
     /// `'static` (see `typed::fn_case`).
     pub(crate) uses_dyn_fn: std::cell::Cell<bool>,
+    /// Whether the function being generated drops a `Result` value as a
+    /// statement. Gleam warns about that itself, so rustc's own
+    /// `unused_must_use` warning on the generated code is turned off there.
+    pub(crate) discards_result: std::cell::Cell<bool>,
     /// Set while a call renders its callee, so a named function that
     /// returns a function is called as itself, not through the boxing
     /// closure it becomes as a value (see `typed::boxing_function_value`).
@@ -118,6 +122,7 @@ impl Context {
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
+            discards_result: std::cell::Cell::new(false),
             callee: std::cell::Cell::new(false),
             function_params: std::cell::RefCell::new(HashSet::new()),
             tail_calls: std::cell::RefCell::new(HashSet::new()),
@@ -164,6 +169,7 @@ impl Context {
             boxed_bindings: std::cell::RefCell::new(HashSet::new()),
             uses_unbox: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
+            discards_result: std::cell::Cell::new(false),
             callee: std::cell::Cell::new(false),
             function_params: std::cell::RefCell::new(HashSet::new()),
             tail_calls: std::cell::RefCell::new(HashSet::new()),
