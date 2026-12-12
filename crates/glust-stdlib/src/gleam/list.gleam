@@ -1,3 +1,4 @@
+import gleam/dict.{type Dict}
 import gleam/order.{type Order}
 
 pub fn map(list: List(a), with fun: fn(a) -> b) -> List(b) {
@@ -261,5 +262,29 @@ pub fn strict_zip(list: List(a), with other: List(b)) -> Result(List(#(a, b)), N
 }
 
 pub fn try_each(over list: List(a), with fun: fn(a) -> Result(b, e)) -> Result(Nil, e) {
+  todo
+}
+
+pub fn min(over list: List(a), with compare: fn(a, a) -> Order) -> Result(a, Nil) {
+  todo
+}
+
+pub fn pop(in list: List(a), one_that is_desired: fn(a) -> Bool) -> Result(#(a, List(a)), Nil) {
+  todo
+}
+
+pub fn pop_map(in list: List(a), one_that is_desired: fn(a) -> Result(b, c)) -> Result(#(b, List(a)), Nil) {
+  todo
+}
+
+pub fn permutations(list: List(a)) -> List(List(a)) {
+  todo
+}
+
+pub fn combinations(items: List(a), by n: Int) -> List(List(a)) {
+  todo
+}
+
+pub fn group(list: List(v), by key: fn(v) -> k) -> Dict(k, List(v)) {
   todo
 }

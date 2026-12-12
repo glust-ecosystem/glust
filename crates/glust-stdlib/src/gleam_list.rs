@@ -510,6 +510,102 @@ pub fn key_pop<K: PartialEq, V>(list: Vec<(K, V)>, key: K) -> Result<(V, Vec<(K,
     }
 }
 
+/// Gleam's `list.min`: on a tie the earlier item stays, as in `max`.
+pub fn min<T: Clone>(list: Vec<T>, compare: impl Fn(T, T) -> crate::gleam_order::Order) -> Result<T, ()> {
+    let mut items = list.into_iter();
+    let first = items.next().ok_or(())?;
+    Ok(items.fold(first, |best, x| {
+        match compare(best.clone(), x.clone()) {
+            crate::gleam_order::Order::Gt => x,
+            _ => best,
+        }
+    }))
+}
+
+/// Gleam's `list.pop`: the first item that matches and the others, in order.
+pub fn pop<T: Clone>(list: Vec<T>, is_desired: impl Fn(T) -> bool) -> Result<(T, Vec<T>), ()> {
+    let mut list = list;
+    match list.iter().position(|x| is_desired(x.clone())) {
+        Some(index) => {
+            let found = list.remove(index);
+            Ok((found, list))
+        }
+        None => Err(()),
+    }
+}
+
+/// Gleam's `list.pop_map`: like `pop`, keeping the callback's `Ok` value.
+pub fn pop_map<T: Clone, U, E>(
+    list: Vec<T>,
+    is_desired: impl Fn(T) -> Result<U, E>,
+) -> Result<(U, Vec<T>), ()> {
+    let mut list = list;
+    for index in 0..list.len() {
+        if let Ok(value) = is_desired(list[index].clone()) {
+            list.remove(index);
+            return Ok((value, list));
+        }
+    }
+    Err(())
+}
+
+/// Gleam's `list.permutations`: each item in turn, followed by every
+/// permutation of the others. Equal items give repeated permutations.
+pub fn permutations<T: Clone>(list: Vec<T>) -> Vec<Vec<T>> {
+    if list.is_empty() {
+        return vec![vec![]];
+    }
+    let mut out = Vec::new();
+    for (i, item) in list.iter().enumerate() {
+        let others: Vec<T> = list
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, x)| x.clone())
+            .collect();
+        for mut rest in permutations(others) {
+            rest.insert(0, item.clone());
+            out.push(rest);
+        }
+    }
+    out
+}
+
+/// Gleam's `list.combinations`: the combinations that use the first item
+/// come first. `n` of 0 gives one empty combination; a negative `n` none.
+pub fn combinations<T: Clone>(items: Vec<T>, n: i64) -> Vec<Vec<T>> {
+    if n == 0 {
+        return vec![vec![]];
+    }
+    match items.split_first() {
+        None => vec![],
+        Some((first, rest)) => {
+            let mut out: Vec<Vec<T>> = combinations(rest.to_vec(), n - 1)
+                .into_iter()
+                .map(|mut c| {
+                    c.insert(0, first.clone());
+                    c
+                })
+                .collect();
+            out.extend(combinations(rest.to_vec(), n));
+            out
+        }
+    }
+}
+
+/// Gleam's `list.group`: each key's items, the latest first (Gleam prepends).
+pub fn group<V: Clone, K: PartialEq>(list: Vec<V>, key: impl Fn(V) -> K) -> crate::gleam_dict::Dict<K, Vec<V>> {
+    let mut groups: crate::gleam_dict::Dict<K, Vec<V>> = Vec::new();
+    for item in list {
+        let k = key(item.clone());
+        match groups.iter_mut().find(|(existing, _)| *existing == k) {
+            Some((_, items)) => items.insert(0, item),
+            None => groups.push((k, vec![item])),
+        }
+    }
+    groups
+}
+
 /// Gleam's `list.interleave`: the transpose, flattened.
 pub fn interleave<T: Clone>(list: Vec<Vec<T>>) -> Vec<T> {
     transpose(list).into_iter().flatten().collect()
@@ -547,5 +643,42 @@ mod everyday_list_tests {
         assert_eq!(interleave(vec![vec![1, 2], vec![10, 20, 30]]), vec![1, 10, 2, 20, 30]);
         assert_eq!(strict_zip(vec![1, 2], vec!["x"]), Err(()));
         assert_eq!(try_each(vec![1, 2, 3], |x| if x < 3 { Ok(()) } else { Err(x) }), Err(3));
+    }
+}
+
+#[cfg(test)]
+mod pick_and_arrange_tests {
+    use super::*;
+    use crate::gleam_order::Order;
+
+    fn cmp(a: i64, b: i64) -> Order {
+        if a < b { Order::Lt } else if a > b { Order::Gt } else { Order::Eq }
+    }
+
+    #[test]
+    fn min_keeps_the_first_of_equal_items() {
+        assert_eq!(min(vec![(2, 'a'), (1, 'b'), (1, 'c')], |x, y| cmp(x.0, y.0)), Ok((1, 'b')));
+        assert_eq!(min(Vec::<i64>::new(), cmp), Err(()));
+    }
+
+    #[test]
+    fn pop_keeps_the_order_of_the_rest() {
+        assert_eq!(pop(vec![1, 2, 3, 4], |x| x > 2), Ok((3, vec![1, 2, 4])));
+        assert_eq!(pop_map(vec![1, 2, 3], |x| if x == 2 { Ok(x * 10) } else { Err(()) }), Ok((20, vec![1, 3])));
+        assert_eq!(pop(vec![1], |x| x > 5), Err(()));
+    }
+
+    #[test]
+    fn permutations_and_combinations_in_gleams_order() {
+        assert_eq!(permutations(vec![1, 1]), vec![vec![1, 1], vec![1, 1]]);
+        assert_eq!(permutations(vec![1, 2, 3])[1], vec![1, 3, 2]);
+        assert_eq!(combinations(vec![1, 2, 3], 2), vec![vec![1, 2], vec![1, 3], vec![2, 3]]);
+        assert_eq!(combinations(vec![1, 2], 0), vec![Vec::<i64>::new()]);
+        assert_eq!(combinations(vec![1, 2], -1), Vec::<Vec<i64>>::new());
+    }
+
+    #[test]
+    fn group_puts_the_latest_item_first() {
+        assert_eq!(group(vec![1, 2, 3, 4, 5], |x| x % 2), vec![(1, vec![5, 3, 1]), (0, vec![4, 2])]);
     }
 }
