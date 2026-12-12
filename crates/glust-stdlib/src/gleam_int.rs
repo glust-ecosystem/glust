@@ -142,7 +142,7 @@ pub fn power(base: i64, exponent: f64) -> Result<f64, ()> {
     if (base < 0 && fractional) || (base == 0 && exponent < 0.0) {
         return Err(());
     }
-    Ok((base as f64).powf(exponent))
+    Ok(crate::gleam_float::finite((base as f64).powf(exponent)))
 }
 
 pub fn square_root(x: i64) -> Result<f64, ()> {
@@ -368,5 +368,16 @@ mod clamp_tests {
         assert_eq!(clamp(5, 10, 0), 5);
         assert_eq!(clamp(15, 10, 0), 10);
         assert_eq!(clamp(-3, 10, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod power_finite_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "float overflow")]
+    fn power_past_the_largest_float_stops() {
+        let _ = power(2, 2000.0);
     }
 }

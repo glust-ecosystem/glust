@@ -1,20 +1,31 @@
 //! Rust implementation of `gleam/float`.
 
 pub fn add(a: f64, b: f64) -> f64 {
-    a + b
+    finite(a + b)
 }
 
 pub fn subtract(a: f64, b: f64) -> f64 {
-    a - b
+    finite(a - b)
 }
 
 pub fn multiply(a: f64, b: f64) -> f64 {
-    a * b
+    finite(a * b)
+}
+
+/// Gleam on Erlang has no infinite `Float`: a result too large to
+/// represent raises `badarith`. Stop the same way, with the message the
+/// generated `+.`, `-.`, `*.` and `/.` use (patch 0103).
+pub(crate) fn finite(x: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        panic!("float overflow: the result is too large for a Float")
+    }
 }
 
 /// An error when dividing by zero, as Gleam's `float.divide`.
 pub fn divide(a: f64, b: f64) -> Result<f64, ()> {
-    if b == 0.0 { Err(()) } else { Ok(a / b) }
+    if b == 0.0 { Err(()) } else { Ok(finite(a / b)) }
 }
 
 /// A float as Gleam on Erlang writes it (`1000.0` is `1.0e3`); the rule
@@ -161,11 +172,11 @@ pub fn negate(x: f64) -> f64 {
 }
 
 pub fn sum(numbers: Vec<f64>) -> f64 {
-    numbers.into_iter().fold(0.0, |a, b| a + b)
+    numbers.into_iter().fold(0.0, |a, b| finite(a + b))
 }
 
 pub fn product(numbers: Vec<f64>) -> f64 {
-    numbers.into_iter().fold(1.0, |a, b| a * b)
+    numbers.into_iter().fold(1.0, |a, b| finite(a * b))
 }
 
 /// An error where Gleam gives one: a negative base with a fractional
@@ -175,7 +186,7 @@ pub fn power(base: f64, exponent: f64) -> Result<f64, ()> {
     if (base < 0.0 && fractional) || (base == 0.0 && exponent < 0.0) {
         Err(())
     } else {
-        Ok(base.powf(exponent))
+        Ok(finite(base.powf(exponent)))
     }
 }
 
@@ -188,7 +199,7 @@ pub fn modulo(dividend: f64, divisor: f64) -> Result<f64, ()> {
     if divisor == 0.0 {
         Err(())
     } else {
-        Ok(dividend - divisor * (dividend / divisor).floor())
+        Ok(finite(dividend - divisor * finite(dividend / divisor).floor()))
     }
 }
 
@@ -226,12 +237,15 @@ mod added_tests {
 /// As Gleam's `float.to_precision`: round `x * 10^precision` to a whole
 /// number, then scale back, so `to_precision(3.14159, 2)` is `3.14`.
 pub fn to_precision(x: f64, precision: i64) -> f64 {
+    // Gleam rounds to an `Int` with no limit and back, which for a whole
+    // `Float` is the same `Float`; rounding as a `Float` keeps that for
+    // numbers past our `Int` limit.
     if precision <= 0 {
-        let factor = 10f64.powf((-precision) as f64);
-        round(x / factor) as f64 * factor
+        let factor = finite(10f64.powf((-precision) as f64));
+        finite(finite(x / factor).round() * factor)
     } else {
-        let factor = 10f64.powf(precision as f64);
-        round(x * factor) as f64 / factor
+        let factor = finite(10f64.powf(precision as f64));
+        finite(finite(x * factor).round() / factor)
     }
 }
 
@@ -240,7 +254,7 @@ pub fn logarithm(x: f64) -> Result<f64, ()> {
 }
 
 pub fn exponential(x: f64) -> f64 {
-    x.exp()
+    finite(x.exp())
 }
 
 pub fn loosely_compare(a: f64, b: f64, tolerance: f64) -> crate::gleam_order::Order {
@@ -304,5 +318,42 @@ mod whole_to_int_tests {
     #[should_panic(expected = "too large for an Int")]
     fn round_past_the_int_limit_stops() {
         round(-1.0e20);
+    }
+}
+
+#[cfg(test)]
+mod finite_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "float overflow")]
+    fn power_past_the_largest_float_stops() {
+        let _ = power(10.0, 400.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "float overflow")]
+    fn exponential_past_the_largest_float_stops() {
+        exponential(1000.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "float overflow")]
+    fn sum_past_the_largest_float_stops() {
+        sum(vec![1.0e308, 1.0e308]);
+    }
+
+    #[test]
+    #[should_panic(expected = "float overflow")]
+    fn product_past_the_largest_float_stops() {
+        product(vec![1.0e200, 1.0e200]);
+    }
+
+    #[test]
+    fn to_precision_works_past_the_int_limit() {
+        assert_eq!(to_precision(1.0e30, 2), 1.0e30);
+        assert_eq!(to_precision(-1.0e25, -3), -1.0e25);
+        assert_eq!(to_precision(3.14159, 2), 3.14);
+        assert_eq!(to_precision(1234.5, -2), 1200.0);
     }
 }
