@@ -65,6 +65,9 @@ pub(crate) struct Context {
     /// segment in a bit array pattern), which is then emitted.
     pub(crate) uses_utf8_split: std::cell::Cell<bool>,
     pub(crate) uses_float_split: std::cell::Cell<bool>,
+    /// Whether `__utf_wide_split` is used (a `utf16_codepoint` or
+    /// `utf32_codepoint` segment in a bit array pattern).
+    pub(crate) uses_utf_wide_split: std::cell::Cell<bool>,
     /// Whether `__bytes_split` is used (a `bytes-size(n)` segment whose
     /// size is not a constant, in a bit array pattern).
     pub(crate) uses_bytes_split: std::cell::Cell<bool>,
@@ -133,6 +136,7 @@ impl Context {
             uses_unbox: std::cell::Cell::new(false),
             uses_utf8_split: std::cell::Cell::new(false),
             uses_float_split: std::cell::Cell::new(false),
+            uses_utf_wide_split: std::cell::Cell::new(false),
             uses_bytes_split: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
             discards_result: std::cell::Cell::new(false),
@@ -184,6 +188,7 @@ impl Context {
             uses_unbox: std::cell::Cell::new(false),
             uses_utf8_split: std::cell::Cell::new(false),
             uses_float_split: std::cell::Cell::new(false),
+            uses_utf_wide_split: std::cell::Cell::new(false),
             uses_bytes_split: std::cell::Cell::new(false),
             uses_dyn_fn: std::cell::Cell::new(false),
             discards_result: std::cell::Cell::new(false),

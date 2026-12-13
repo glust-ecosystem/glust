@@ -213,6 +213,19 @@ fn generate_typed_module_inner(
         out.push_line("}");
     }
 
+    if ctx.uses_utf_wide_split.get() {
+        // A `utf16_codepoint` or `utf32_codepoint` segment reads one code
+        // point off the front, as on Erlang: UTF-16 takes a surrogate pair
+        // as one code point, and a lone surrogate, a value past U+10FFFF or
+        // too few bytes do not match.
+        out.push_line("#[allow(dead_code)]");
+        out.push_line("fn __utf_wide_split(bytes: &[u8], wide: bool, little: bool) -> Option<(u32, &[u8])> {");
+        out.push_line_indented("let unit = |at: usize, size: usize| -> Option<u32> { let mut part = bytes.get(at..at + size)?.to_vec(); if little { part.reverse(); } Some(part.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b))) };".to_string());
+        out.push_line_indented("let (c, len) = if wide { (unit(0, 4)?, 4) } else { match unit(0, 2)? { high @ 0xd800..=0xdbff => match unit(2, 2)? { low @ 0xdc00..=0xdfff => (0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00), 4), _ => return None }, c => (c, 2) } };".to_string());
+        out.push_line_indented("char::from_u32(c).map(|_| (c, &bytes[len..]))".to_string());
+        out.push_line("}");
+    }
+
     Ok(out.finish())
 }
 
@@ -3629,8 +3642,8 @@ impl<'a> PatternRender<'a> {
             let unsupported = || {
                 anyhow::anyhow!(
                     "this bit array pattern segment is not supported yet (only bytes, \
-                     sized integers, floats, utf8, utf16 and utf32 string literals, \
-                     `utf8_codepoint`, `bytes-size(n)` and a final `:bytes` or `:bits` rest)"
+                     sized integers, floats, utf8, utf16 and utf32 string literals and code \
+                     points, `bytes-size(n)` and a final `:bytes` or `:bits` rest)"
                 )
             };
             let size_of = |v: &Pattern<Arc<Type>>| match v {
@@ -3712,6 +3725,33 @@ impl<'a> PatternRender<'a> {
                 continue;
             }
             let kind = bit_segment_kind(&segment.options, size_of)?;
+            if let BitSegment::Utf16Or32Codepoint { wide, little } = kind {
+                // As for `utf8_codepoint`: no fixed length, so the bytes so
+                // far end this lift and the next one reads the code point.
+                let rest = format!("__wcr{}", self.counter);
+                self.counter += 1;
+                items.push(format!("{rest} @ .."));
+                self.lifts.push(Lift {
+                    guard_view: None,
+                    boxed: false,
+                    view: std::mem::replace(&mut view, format!("__utf_wide_split({rest}, {wide}, {little})")),
+                    pattern: format!("{open}[{}]{close}", std::mem::take(&mut items).join(", ")),
+                    prelude: std::mem::take(&mut prelude),
+                });
+                self.ctx.uses_utf_wide_split.set(true);
+                let codepoint = match segment.value.as_ref() {
+                    Pattern::Variable { name, .. } => {
+                        let name = crate::rust_ident(name);
+                        prelude.push_str(&format!("let {name}: u32 = __wcp_{name}; "));
+                        format!("__wcp_{name}")
+                    }
+                    Pattern::Discard { .. } => "_".to_string(),
+                    _ => return Err(unsupported()),
+                };
+                open = format!("Some(({codepoint}, ");
+                close = "))".to_string();
+                continue;
+            }
             if let BitSegment::Float { bytes, little } = kind {
                 // Reading a float can fail (NaN and the infinities do not
                 // match), so, as for `utf8_codepoint`, the bytes so far end
@@ -5606,6 +5646,19 @@ mod tests {
             "{code}"
         );
         assert!(code.contains("__bytes_split(__vsr1, (*std::borrow::Borrow::<i64>::borrow(&n) * 2i64) - 1i64)"), "{code}");
+    }
+
+    /// G0.18: `utf16_codepoint` and `utf32_codepoint` in a pattern were
+    /// refused; they read one code point, as `utf8_codepoint` does.
+    #[test]
+    fn utf16_and_utf32_codepoint_segments_in_patterns() {
+        let code = compile(
+            "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<c:utf16_codepoint, rest:bytes>> -> 1\n    <<0, c:utf32_codepoint-little, _:bytes>> -> 2\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("__utf_wide_split(__wcr1, false, false)"), "{code}");
+        assert!(code.contains("__utf_wide_split(__wcr"), "{code}");
+        assert!(code.contains(", true, true)"), "{code}");
+        assert!(code.contains("fn __utf_wide_split(bytes: &[u8], wide: bool, little: bool) -> Option<(u32, &[u8])> {"), "{code}");
     }
 
     #[test]
