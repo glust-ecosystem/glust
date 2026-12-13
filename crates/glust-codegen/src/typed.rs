@@ -3774,6 +3774,20 @@ impl<'a> PatternRender<'a> {
                         format!("__fl_{name}")
                     }
                     Pattern::Discard { .. } => "_".to_string(),
+                    // `<<1.5:float>>`: Erlang builds the literal's bytes at
+                    // the segment's size and compares them, so a 32-bit
+                    // segment compares the literal rounded to 32 bits.
+                    Pattern::Float { value, .. } => {
+                        let binder = format!("__fll{}", self.counter);
+                        self.counter += 1;
+                        let literal = if bytes == 4 {
+                            format!("(({value}) as f32 as f64)")
+                        } else {
+                            format!("({value})")
+                        };
+                        self.guards.push(format!("{binder} == {literal}"));
+                        binder
+                    }
                     _ => return Err(unsupported()),
                 };
                 open = format!("Some(({part}, ");
@@ -5646,6 +5660,18 @@ mod tests {
             "{code}"
         );
         assert!(code.contains("__bytes_split(__vsr1, (*std::borrow::Borrow::<i64>::borrow(&n) * 2i64) - 1i64)"), "{code}");
+    }
+
+    /// G0.18: a float literal in a bit array pattern was refused. It
+    /// matches through a guard; at 32 bits the literal is first rounded to
+    /// 32 bits, as Erlang builds the literal's bytes at the segment's size.
+    #[test]
+    fn float_literals_in_bit_array_patterns() {
+        let code = compile(
+            "pub fn f(b: BitArray) -> Int {\n  case b {\n    <<1.5:float, _:bytes>> -> 1\n    <<0.1:float-size(32)-little>> -> 2\n    _ -> 0\n  }\n}\n",
+        );
+        assert!(code.contains("== (1.5)"), "{code}");
+        assert!(code.contains("== ((0.1) as f32 as f64)"), "{code}");
     }
 
     /// G0.18: `utf16_codepoint` and `utf32_codepoint` in a pattern were
