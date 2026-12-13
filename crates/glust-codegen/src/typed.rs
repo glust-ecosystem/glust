@@ -1643,6 +1643,7 @@ fn expr_code(
             }
         }
         TypedExpr::Tuple { elements, .. } => {
+            check_tuple_size(elements.len())?;
             let items = elements
                 .iter()
                 .map(|e| owned_expr(e, generics, ctx))
@@ -4286,6 +4287,7 @@ fn constant_to_rust_as(
             Ok(format!("{} {{ {} }}", info.path, named.join(", ")))
         }
         Constant::Tuple { elements, .. } => {
+            check_tuple_size(elements.len())?;
             let items = elements
                 .iter()
                 .map(|element| constant_to_rust(element, ctx))
@@ -4670,6 +4672,7 @@ fn rust_type(
             TypeVar::Link { type_ } => rust_type(type_, generics, as_param, current_module, ctx),
         },
         Type::Tuple { elements, .. } => {
+            check_tuple_size(elements.len())?;
             let items = elements
                 .iter()
                 .map(|a| rust_type(a, generics, false, current_module, ctx))
@@ -4677,6 +4680,23 @@ fn rust_type(
             Ok(format!("({})", items.join(", ")))
         }
     }
+}
+
+/// The most fields a Gleam tuple may have here. Rust implements `Debug`,
+/// `PartialEq` and the other traits the generated code needs only for
+/// tuples of up to 12 fields, so a bigger one used to pass Glust and fail
+/// in rustc (E0277, E0369) with Rust's types in the message.
+const MAX_TUPLE_SIZE: usize = 12;
+
+fn check_tuple_size(size: usize) -> Result<()> {
+    if size > MAX_TUPLE_SIZE {
+        bail!(
+            "tuples of more than {MAX_TUPLE_SIZE} elements are not supported yet (this one has \
+             {size}): Rust compares and prints tuples of up to {MAX_TUPLE_SIZE}. Put some of the \
+             elements in a nested tuple or a record"
+        );
+    }
+    Ok(())
 }
 
 /// Render a `Type` using a pre-computed generic map (custom type definitions

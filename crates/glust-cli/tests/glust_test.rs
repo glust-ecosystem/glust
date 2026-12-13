@@ -209,6 +209,43 @@ fn an_int_overflow_stops_a_release_build_too() {
     assert!(stderr.contains("overflow"), "{stderr}");
 }
 
+/// Rust gives tuples `Debug` and `PartialEq` only up to 12 fields. A
+/// 13-tuple used to pass Glust and fail in rustc with E0369 and Rust's
+/// types; Glust must refuse it in Gleam's terms. A 12-tuple still works.
+#[test]
+fn a_tuple_over_twelve_elements_is_refused_with_a_message() {
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    let source = |n: usize| {
+        let types = vec!["Int"; n].join(", ");
+        let values = (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        format!(
+            "import gleam/io\n\nfn make() -> #({types}) {{\n  #({values})\n}}\n\n\
+             pub fn main() {{\n  case make() == make() {{\n    True -> io.println(\"same\")\n    \
+             False -> io.println(\"different\")\n  }}\n}}\n"
+        )
+    };
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_glust"))
+            .args(["build", "--path"])
+            .arg(&project)
+            .env("CARGO_TARGET_DIR", work.path().join("target"))
+            .env("GLUST_BUILD_DIR", work.path().join("build"))
+            .output()
+            .expect("run glust")
+    };
+    std::fs::write(project.join("src/testing.gleam"), source(13)).unwrap();
+    let output = build();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("tuples of more than 12 elements are not supported yet (this one has 13)"), "{stderr}");
+    assert!(!stderr.contains("E0369"), "{stderr}");
+    std::fs::write(project.join("src/testing.gleam"), source(12)).unwrap();
+    let output = build();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}
+
 /// Gleam on Erlang has no infinite Float: `1.0e308 *. 10.0` raises
 /// `badarith`. Rust gives `inf`, and the program used to print "inf" and
 /// carry on. It must stop instead.
