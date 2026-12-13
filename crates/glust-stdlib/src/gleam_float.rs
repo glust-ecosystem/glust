@@ -357,3 +357,37 @@ mod finite_tests {
         assert_eq!(to_precision(1234.5, -2), 1200.0);
     }
 }
+
+thread_local! {
+    /// The state of `random`: splitmix64, seeded once per thread from the
+    /// standard library's random hash keys and the clock. Erlang's `rand`
+    /// seeds itself the same way, once per process, from the system.
+    static RANDOM_STATE: std::cell::Cell<u64> = std::cell::Cell::new({
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        hasher.write_u64(now);
+        hasher.finish()
+    });
+}
+
+/// The next 64 random bits (splitmix64). Not for secrets.
+pub(crate) fn random_bits() -> u64 {
+    RANDOM_STATE.with(|state| {
+        let next = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        state.set(next);
+        let mut z = next;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    })
+}
+
+/// A random float, at least 0.0 and less than 1.0, as `rand:uniform/0`.
+pub fn random() -> f64 {
+    // The top 53 bits make every value a multiple of 2^-53 below 1.0.
+    (random_bits() >> 11) as f64 / (1u64 << 53) as f64
+}

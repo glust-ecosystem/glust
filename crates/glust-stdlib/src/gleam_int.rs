@@ -70,13 +70,11 @@ pub fn parse(string: String) -> Result<i64, ()> {
     string.parse().map_err(|_| ())
 }
 
-pub fn random() -> i64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let s = RandomState::new();
-    let mut hasher = s.build_hasher();
-    hasher.write_u64(0);
-    hasher.finish() as i64
+/// A random integer from 0 up to, not including, `max` (for a negative
+/// `max`, from `max` up to 0), computed as gleam_stdlib does:
+/// `float.random() *. to_float(max)`, floored and rounded.
+pub fn random(max: i64) -> i64 {
+    crate::gleam_float::round(crate::gleam_float::floor(crate::gleam_float::random() * max as f64))
 }
 
 pub fn to_base(x: i64, base: i64) -> String {

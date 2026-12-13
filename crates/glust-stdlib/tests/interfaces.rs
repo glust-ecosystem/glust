@@ -13,7 +13,6 @@ use std::path::Path;
 /// Their Rust signatures differ from Gleam's stdlib, so exposing them would
 /// mislead. Fix the signature before removing an entry.
 const RUST_ONLY: &[&str] = &[
-    "int::random",    // Gleam: random(max: Int) -> Int
     "int::to_base",   // helper; Gleam has to_base_string(Int, base: Int) -> Result(String, Nil)
     "int::byte_size", // not in Gleam's gleam/int
     "int::bit_size",  // not in Gleam's gleam/int

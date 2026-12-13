@@ -158,3 +158,8 @@ pub fn bitwise_shift_left(x: Int, y: Int) -> Int {
 pub fn bitwise_shift_right(x: Int, y: Int) -> Int {
   todo
 }
+
+/// A random integer from 0 up to, not including, `max`.
+pub fn random(max: Int) -> Int {
+  todo
+}

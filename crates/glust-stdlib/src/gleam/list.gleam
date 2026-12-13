@@ -288,3 +288,13 @@ pub fn combinations(items: List(a), by n: Int) -> List(List(a)) {
 pub fn group(list: List(v), by key: fn(v) -> k) -> Dict(k, List(v)) {
   todo
 }
+
+/// The elements in a random order.
+pub fn shuffle(list: List(a)) -> List(a) {
+  todo
+}
+
+/// Up to `n` elements of the list, chosen at random.
+pub fn sample(from list: List(a), up_to n: Int) -> List(a) {
+  todo
+}

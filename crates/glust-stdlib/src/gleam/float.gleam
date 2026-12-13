@@ -116,3 +116,8 @@ pub fn loosely_compare(
 ) -> Order {
   todo
 }
+
+/// A random float, at least 0.0 and less than 1.0.
+pub fn random() -> Float {
+  todo
+}

@@ -682,3 +682,80 @@ mod pick_and_arrange_tests {
         assert_eq!(group(vec![1, 2, 3, 4, 5], |x| x % 2), vec![(1, vec![5, 3, 1]), (0, vec![4, 2])]);
     }
 }
+
+/// The elements in a random order (Fisher-Yates, with `float.random`'s
+/// source).
+pub fn shuffle<T>(list: Vec<T>) -> Vec<T> {
+    let mut list = list;
+    for i in (1..list.len()).rev() {
+        let j = (crate::gleam_float::random_bits() % (i as u64 + 1)) as usize;
+        list.swap(i, j);
+    }
+    list
+}
+
+/// Up to `n` elements chosen at random, each element at most once
+/// (reservoir sampling). `n` of 0 or less gives `[]`; a list shorter than
+/// `n` gives all of it.
+pub fn sample<T>(list: Vec<T>, n: i64) -> Vec<T> {
+    let n = usize::try_from(n).unwrap_or(0);
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut kept: Vec<T> = Vec::with_capacity(n.min(list.len()));
+    for (i, item) in list.into_iter().enumerate() {
+        if kept.len() < n {
+            kept.push(item);
+        } else {
+            let j = (crate::gleam_float::random_bits() % (i as u64 + 1)) as usize;
+            if j < n {
+                kept[j] = item;
+            }
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::*;
+
+    /// int.random, float.random, list.shuffle and list.sample were missing
+    /// (`int.random` existed with no argument and an arbitrary range).
+    #[test]
+    fn random_values_stay_in_range_and_keep_the_members() {
+        for _ in 0..2000 {
+            let f = crate::gleam_float::random();
+            assert!((0.0..1.0).contains(&f), "{f}");
+            let n = crate::gleam_int::random(7);
+            assert!((0..7).contains(&n), "{n}");
+            let m = crate::gleam_int::random(-3);
+            assert!((-3..=0).contains(&m), "{m}");
+        }
+        assert_eq!(crate::gleam_int::random(0), 0);
+        let mut seen = [false; 7];
+        for _ in 0..2000 {
+            seen[crate::gleam_int::random(7) as usize] = true;
+        }
+        assert!(seen.iter().all(|s| *s), "every value from 0 to 6 comes up");
+
+        let items: Vec<i64> = (1..=20).collect();
+        let mut shuffled = shuffle(items.clone());
+        assert_eq!(shuffled.len(), 20);
+        shuffled.sort();
+        assert_eq!(shuffled, items);
+        assert!((0..50).any(|_| shuffle(items.clone()) != items), "the order changes");
+
+        assert_eq!(sample(items.clone(), 0), Vec::<i64>::new());
+        assert_eq!(sample(items.clone(), -2), Vec::<i64>::new());
+        let mut all = sample(items.clone(), 30);
+        all.sort();
+        assert_eq!(all, items);
+        let mut some = sample(items.clone(), 5);
+        assert_eq!(some.len(), 5);
+        some.sort();
+        some.dedup();
+        assert_eq!(some.len(), 5);
+        assert!(some.iter().all(|x| items.contains(x)));
+    }
+}
