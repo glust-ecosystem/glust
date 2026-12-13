@@ -248,7 +248,8 @@ fn a_tuple_over_twelve_elements_is_refused_with_a_message() {
 
 /// Gleam on Erlang has no infinite Float: `1.0e308 *. 10.0` raises
 /// `badarith`. Rust gives `inf`, and the program used to print "inf" and
-/// carry on. It must stop instead.
+/// carry on. It must stop instead, with the report `gleam run` prints for
+/// an Erlang error (G0.100), not a Rust panic.
 #[test]
 fn a_float_overflow_stops_the_program() {
     let work = copy_fixture("testing");
@@ -282,8 +283,12 @@ fn a_float_overflow_stops_the_program() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(!stdout.contains("inf"), "printed: {stdout}");
-    assert!(!run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stderr.contains("float overflow"), "{stderr}");
+    assert_eq!(run.status.code(), Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("Erlang error"), "{stderr}");
+    assert!(stderr.contains("erlang:error(Badarith)"), "{stderr}");
+    assert!(stderr.contains("erlang.*"), "{stderr}");
+    assert!(stderr.contains("testing.main"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
 /// Gleam ignores what `main` returns. A `main` that returns a `Result`

@@ -16,7 +16,7 @@ use gleam_core::ast::{
 };
 use gleam_core::type_::{Type, TypeVar};
 
-use crate::{binop_code, escape_string, rust_visibility, var_to_rust, ConstructorRef, Context, Emitter};
+use crate::{binop_code, binop_code_with, escape_string, rust_visibility, var_to_rust, ConstructorRef, Context, Emitter};
 
 /// Generate Rust source for a fully typed Gleam module.
 ///
@@ -1578,8 +1578,9 @@ fn expr_code(
             operator,
             left,
             right,
+            location,
             ..
-        } => binop_to_rust(operator, left, right, generics, ctx),
+        } => binop_to_rust(operator, left, right, location.start, generics, ctx),
         TypedExpr::Case {
             subjects, clauses, type_, ..
         } => {
@@ -2862,6 +2863,7 @@ fn binop_to_rust(
     operator: &BinOp,
     left: &TypedExpr,
     right: &TypedExpr,
+    offset: u32,
     generics: &mut HashMap<u64, String>,
     ctx: &Context,
 ) -> Result<String> {
@@ -2871,7 +2873,26 @@ fn binop_to_rust(
 
     let left = operand(expr_to_rust(left, generics, ctx)?);
     let right = operand(expr_to_rust(right, generics, ctx)?);
-    Ok(binop_code(operator, &left, &right))
+    Ok(binop_code_with(operator, &left, &right, &float_overflow_code(operator, offset, ctx)))
+}
+
+/// A Float operator whose result is too large raises `badarith` on Erlang;
+/// stop with the report `gleam run` prints for it, at the operator's line.
+fn float_overflow_code(operator: &BinOp, offset: u32, ctx: &Context) -> String {
+    let erlang_operator = match operator {
+        BinOp::AddFloat => "+",
+        BinOp::SubFloat => "-",
+        BinOp::MultFloat => "*",
+        _ => "/",
+    };
+    format!(
+        "crate::gleam_inspect::float_overflow({}, {}, {}, {}, {})",
+        escape_string(erlang_operator),
+        escape_string(&ctx.echo_file),
+        escape_string(&ctx.current_module),
+        escape_string(&ctx.current_function.borrow()),
+        line_of(&ctx.line_starts, offset),
+    )
 }
 
 /// A Gleam block (`{ a && b } || c`) or `case` used as an operand is a Rust

@@ -797,6 +797,16 @@ fn binop_to_rust(
 /// The check is a block; a caller that uses it as an operand wraps it in
 /// parentheses (`operand`).
 pub(crate) fn binop_code(operator: &BinOp, left: &str, right: &str) -> String {
+    binop_code_with(operator, left, right, FLOAT_OVERFLOW_PANIC)
+}
+
+/// The panic for a Float overflow where no source position is known
+/// (guards and constants).
+const FLOAT_OVERFLOW_PANIC: &str = "panic!(\"float overflow: the result is too large for a Float\")";
+
+/// `binop_code`, with `overflow` as the code that stops the program when a
+/// Float operator's result is too large (it must have type `!`).
+pub(crate) fn binop_code_with(operator: &BinOp, left: &str, right: &str, overflow: &str) -> String {
     let safe_int_divisor = || {
         let digits = right.trim_end_matches("i64").replace('_', "");
         digits.parse::<i64>().is_ok_and(|n| n != 0 && n != -1)
@@ -821,10 +831,10 @@ pub(crate) fn binop_code(operator: &BinOp, left: &str, right: &str) -> String {
         BinOp::DivFloat if !safe_float_divisor() => format!(
             "{{ let (__n, __d): (f64, f64) = ({left}, {right}); \
              if __d == 0.0 {{ 0.0 }} else {{ {} }} }}",
-            finite_float("__n / __d")
+            finite_float("__n / __d", overflow)
         ),
         BinOp::AddFloat | BinOp::SubFloat | BinOp::MultFloat | BinOp::DivFloat => {
-            finite_float(&format!("{left} {} {right}", binop_symbol(operator)))
+            finite_float(&format!("{left} {} {right}", binop_symbol(operator)), overflow)
         }
         _ => format!("{left} {} {right}", binop_symbol(operator)),
     }
@@ -834,11 +844,8 @@ pub(crate) fn binop_code(operator: &BinOp, left: &str, right: &str) -> String {
 /// to represent raises `badarith`. Rust gives `inf` and goes on, so the
 /// program would print `inf` or a wrong number. Stop instead, as Erlang
 /// does. Finite operands never give NaN with these four operators.
-fn finite_float(code: &str) -> String {
-    format!(
-        "{{ let __f: f64 = {code}; \
-         if __f.is_finite() {{ __f }} else {{ panic!(\"float overflow: the result is too large for a Float\") }} }}"
-    )
+fn finite_float(code: &str, overflow: &str) -> String {
+    format!("{{ let __f: f64 = {code}; if __f.is_finite() {{ __f }} else {{ {overflow} }} }}")
 }
 
 pub(crate) fn binop_symbol(operator: &BinOp) -> &'static str {

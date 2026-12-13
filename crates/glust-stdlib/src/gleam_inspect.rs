@@ -30,6 +30,10 @@ pub struct Crash {
     pub message: String,
     /// The Gleam text of the value a `let assert` did not match.
     pub value: Option<String>,
+    /// For an error raised outside Gleam (kind `Erlang error`): the
+    /// Erlang reason as Gleam prints it (`Badarith`) and the Erlang
+    /// function that raised it (`erlang.*`).
+    pub outside: Option<(&'static str, &'static str)>,
 }
 
 thread_local! {
@@ -51,9 +55,42 @@ pub fn crash(
     value: Option<String>,
 ) -> ! {
     let message = message.unwrap_or_else(|| default_message(kind).to_string());
-    let crash = Crash { kind, file, module, function, line, message: message.clone(), value };
+    let crash = Crash { kind, file, module, function, line, message: message.clone(), value, outside: None };
     LAST_CRASH.with(|last| *last.borrow_mut() = Some(crash));
     std::panic::panic_any(message)
+}
+
+/// Stop the program where Erlang would raise `badarith` for a `Float`
+/// operator: its result is too large to represent (Gleam on Erlang has no
+/// infinite `Float`). `operator` is the Erlang operator (`*`, `+`, `-`,
+/// `/`); `gleam run` reports it as an error outside Gleam, with the
+/// operator's frame on top.
+pub fn float_overflow(
+    operator: &'static str,
+    file: &'static str,
+    module: &'static str,
+    function: &'static str,
+    line: u32,
+) -> ! {
+    let erlang_function = match operator {
+        "*" => "erlang.*",
+        "+" => "erlang.+",
+        "-" => "erlang.-",
+        _ => "erlang./",
+    };
+    let message = "An error occurred outside of Gleam.".to_string();
+    let crash = Crash {
+        kind: "Erlang error",
+        file,
+        module,
+        function,
+        line,
+        message: message.clone(),
+        value: None,
+        outside: Some(("Badarith", erlang_function)),
+    };
+    LAST_CRASH.with(|last| *last.borrow_mut() = Some(crash));
+    std::panic::panic_any(format!("float overflow: {message}"))
 }
 
 /// The details of the last Gleam crash on this thread, taken (so the
@@ -80,12 +117,18 @@ pub fn default_message(kind: &str) -> &'static str {
 /// so only the frame where the crash happened is listed; Erlang lists the
 /// callers too.
 pub fn report(crash: &Crash) -> String {
-    let details = match &crash.value {
-        Some(value) => format!("unmatched value:\n  {value}\n\n"),
-        None => String::new(),
+    let (details, top) = match (&crash.value, crash.outside) {
+        (Some(value), _) => (format!("unmatched value:\n  {value}\n\n"), String::new()),
+        // `error_details` and `error_frame` of gleam@@main.erl for an
+        // Erlang error: the reason, and the raising BIF with no source.
+        (None, Some((reason, function))) => (
+            format!("erlang:error({reason})\n\n"),
+            format!("  {function}\u{1b}[90m unknown source\u{1b}[0m\n"),
+        ),
+        (None, None) => (String::new(), String::new()),
     };
     format!(
-        "\u{1b}[31;1mruntime error\u{1b}[39m: {}\u{1b}[0m\n\n{}\n\n{details}stacktrace:\n  {}.{}\u{1b}[90m {}:{}\u{1b}[0m\n\n",
+        "\u{1b}[31;1mruntime error\u{1b}[39m: {}\u{1b}[0m\n\n{}\n\n{details}stacktrace:\n{top}  {}.{}\u{1b}[90m {}:{}\u{1b}[0m\n\n",
         crash.kind, crash.message, crash.module, crash.function, crash.file, crash.line
     )
 }
@@ -340,6 +383,7 @@ mod crash_tests {
             line: 12,
             message: default_message("let assert").to_string(),
             value: Some("Error(Nil)".to_string()),
+            outside: None,
         };
         assert_eq!(
             report(&crash),
@@ -355,5 +399,23 @@ mod crash_tests {
              stacktrace:\n  app/parse.line\u{1b}[90m src/app.gleam:12\u{1b}[0m\n\n"
         );
         assert_eq!(default_message("todo"), "`todo` expression evaluated. This code has not yet been implemented.");
+    }
+
+    /// G0.100: a Float operator's overflow is `badarith` on Erlang, which
+    /// `gleam run` reports as an error outside Gleam, the operator's frame
+    /// first.
+    #[test]
+    fn a_float_overflow_is_reported_as_badarith() {
+        let caught = std::panic::catch_unwind(|| float_overflow("*", "src/app.gleam", "app", "grow", 4));
+        assert!(caught.is_err());
+        let crash = take_crash().expect("the crash is kept for the report");
+        assert_eq!(
+            report(&crash),
+            "\u{1b}[31;1mruntime error\u{1b}[39m: Erlang error\u{1b}[0m\n\n\
+             An error occurred outside of Gleam.\n\n\
+             erlang:error(Badarith)\n\n\
+             stacktrace:\n  erlang.*\u{1b}[90m unknown source\u{1b}[0m\n  \
+             app.grow\u{1b}[90m src/app.gleam:4\u{1b}[0m\n\n"
+        );
     }
 }
