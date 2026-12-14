@@ -155,6 +155,50 @@ pub fn crashed() -> bool {
     CRASHED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The 16-bit float (IEEE 754 binary16) nearest to `x`, rounding ties to
+/// even, for a `float-size(16)` bit array segment; `None` when `x` is too
+/// large for 16 bits (Erlang raises `badarg` there).
+pub fn f16_bits(x: f64) -> Option<u16> {
+    if !x.is_finite() {
+        return None;
+    }
+    let sign: u16 = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a == 0.0 {
+        return Some(sign);
+    }
+    // 65504 is the largest 16-bit float; from 65520 up, rounding gives inf.
+    if a >= 65520.0 {
+        return None;
+    }
+    if a < 6.103_515_625e-5 {
+        // Below the smallest normal (2^-14): a count of 2^-24 steps. A count
+        // of 1024 is the smallest normal's bits, which is right.
+        return Some(sign | (a * 16_777_216.0).round_ties_even() as u16);
+    }
+    let mut exponent = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let mut fraction = ((a / 2f64.powi(exponent) - 1.0) * 1024.0).round_ties_even() as u16;
+    if fraction == 1024 {
+        exponent += 1;
+        fraction = 0;
+    }
+    Some(sign | (((exponent + 15) as u16) << 10) | fraction)
+}
+
+/// The value of a 16-bit float; infinities and NaN come back as they are,
+/// so a reader can refuse them as Erlang does.
+pub fn f16_value(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let fraction = f64::from(bits & 0x3ff);
+    match exponent {
+        0 => sign * fraction * 2f64.powi(-24),
+        31 if fraction == 0.0 => sign * f64::INFINITY,
+        31 => f64::NAN,
+        _ => sign * (1.0 + fraction / 1024.0) * 2f64.powi(exponent - 15),
+    }
+}
+
 pub fn bool(value: bool) -> String {
     if value { "True" } else { "False" }.to_string()
 }
@@ -399,6 +443,33 @@ mod crash_tests {
              stacktrace:\n  app/parse.line\u{1b}[90m src/app.gleam:12\u{1b}[0m\n\n"
         );
         assert_eq!(default_message("todo"), "`todo` expression evaluated. This code has not yet been implemented.");
+    }
+
+    /// G0.18: 16-bit floats in bit arrays.
+    #[test]
+    fn sixteen_bit_floats_round_and_read_back() {
+        for (x, bits) in [
+            (1.0, 0x3c00u16),
+            (-2.0, 0xc000),
+            (0.5, 0x3800),
+            (65504.0, 0x7bff),
+            (0.1, 0x2e66),
+            (1.0e-7, 0x0002),
+            (6.0e-8, 0x0001),
+            (0.0, 0x0000),
+            (1.0 + 1.0 / 2048.0, 0x3c00), // a tie rounds to even
+            (1.0 + 3.0 / 2048.0, 0x3c02),
+        ] {
+            assert_eq!(f16_bits(x), Some(bits), "{x}");
+        }
+        assert_eq!(f16_bits(65520.0), None);
+        assert_eq!(f16_bits(1.0e10), None);
+        assert_eq!(f16_value(0x3c00), 1.0);
+        assert_eq!(f16_value(0x2e66), 0.0999755859375);
+        assert_eq!(f16_value(0x0001), 2f64.powi(-24));
+        assert_eq!(f16_value(0x7bff), 65504.0);
+        assert!(f16_value(0x7c00).is_infinite());
+        assert!(f16_value(0x7e00).is_nan());
     }
 
     /// G0.100: a Float operator's overflow is `badarith` on Erlang, which

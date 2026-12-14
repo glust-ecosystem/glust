@@ -208,7 +208,7 @@ fn generate_typed_module_inner(
         out.push_line_indented("let (head, rest) = bytes.split_at_checked(size)?;".to_string());
         out.push_line_indented("let mut head = head.to_vec();".to_string());
         out.push_line_indented("if little { head.reverse(); }".to_string());
-        out.push_line_indented("let value = if size == 4 { f32::from_be_bytes(head.try_into().ok()?) as f64 } else { f64::from_be_bytes(head.try_into().ok()?) };".to_string());
+        out.push_line_indented("let value = match size { 2 => crate::gleam_inspect::f16_value(u16::from_be_bytes(head.try_into().ok()?)), 4 => f32::from_be_bytes(head.try_into().ok()?) as f64, _ => f64::from_be_bytes(head.try_into().ok()?) };".to_string());
         out.push_line_indented("value.is_finite().then_some((value, rest))".to_string());
         out.push_line("}");
     }
@@ -3780,10 +3780,10 @@ impl<'a> PatternRender<'a> {
                     Pattern::Float { value, .. } => {
                         let binder = format!("__fll{}", self.counter);
                         self.counter += 1;
-                        let literal = if bytes == 4 {
-                            format!("(({value}) as f32 as f64)")
-                        } else {
-                            format!("({value})")
+                        let literal = match bytes {
+                            2 => format!("crate::gleam_inspect::f16_bits({value}).map_or(f64::NAN, crate::gleam_inspect::f16_value)"),
+                            4 => format!("(({value}) as f32 as f64)"),
+                            _ => format!("({value})"),
                         };
                         self.guards.push(format!("{binder} == {literal}"));
                         binder
@@ -5662,6 +5662,20 @@ mod tests {
         assert!(code.contains("__bytes_split(__vsr1, (*std::borrow::Borrow::<i64>::borrow(&n) * 2i64) - 1i64)"), "{code}");
     }
 
+    /// G0.18: 16-bit float segments and the `native` option were refused.
+    #[test]
+    fn sixteen_bit_floats_and_native_segments() {
+        let code = compile(
+            "pub fn f(x: Float) -> BitArray {\n  <<x:float-size(16), 1:size(16)-native>>\n}\n\npub fn g(b: BitArray) -> Float {\n  case b {\n    <<y:float-size(16)-little, _:bytes>> -> y\n    _ -> 0.0\n  }\n}\n",
+        );
+        assert!(code.contains("crate::gleam_inspect::f16_bits((x) as f64)"), "{code}");
+        assert!(code.contains("__float_split(__flr"), "{code}");
+        assert!(code.contains(", 2, true)"), "{code}");
+        assert!(code.contains("2 => crate::gleam_inspect::f16_value("), "{code}");
+        let native = if cfg!(target_endian = "little") { "to_le_bytes())[..2]" } else { "to_be_bytes())[6..]" };
+        assert!(code.contains(native), "{code}");
+    }
+
     /// G0.18: a float literal in a bit array pattern was refused. It
     /// matches through a guard; at 32 bits the literal is first rounded to
     /// 32 bits, as Erlang builds the literal's bytes at the segment's size.
@@ -6090,7 +6104,12 @@ fn bit_segment_kind<V>(
         _ => {}
     }
     // `utf16` and `utf32` take only an endianness (the Gleam typer checks).
-    let little = options.iter().any(|o| matches!(o, BitArrayOption::Little { .. }));
+    // `native` is the endianness of the machine that runs the program;
+    // Glust builds for the machine it runs on.
+    let native_little = cfg!(target_endian = "little");
+    let little = options.iter().any(|o| {
+        matches!(o, BitArrayOption::Little { .. }) || (native_little && matches!(o, BitArrayOption::Native { .. }))
+    });
     for option in options {
         match option {
             BitArrayOption::Utf16 { .. } => return Ok(BitSegment::Utf16Or32 { wide: false, little }),
@@ -6107,7 +6126,7 @@ fn bit_segment_kind<V>(
     let unsupported = || {
         anyhow::anyhow!(
             "bit array segments with a size that is not a constant whole number of bytes \
-             (up to 64 bits), 16-bit floats, or the native option, are not supported yet"
+             (up to 64 bits) are not supported yet"
         )
     };
     let (mut size, mut unit, mut little, mut signed) = (8i64, 1i64, false, false);
@@ -6120,6 +6139,7 @@ fn bit_segment_kind<V>(
             BitArrayOption::Float { .. } => {}
             BitArrayOption::Int { .. } | BitArrayOption::Big { .. } | BitArrayOption::Unsigned { .. } => {}
             BitArrayOption::Little { .. } => little = true,
+            BitArrayOption::Native { .. } => little = native_little,
             BitArrayOption::Signed { .. } => signed = true,
             BitArrayOption::Size { value, .. } => size = size_of(value).ok_or_else(unsupported)?,
             BitArrayOption::Unit { value, .. } => unit = i64::from(*value),
@@ -6133,7 +6153,7 @@ fn bit_segment_kind<V>(
     let bytes = (bits / 8) as usize;
     if float {
         return match bytes {
-            4 | 8 => Ok(BitSegment::Float { bytes, little }),
+            2 | 4 | 8 => Ok(BitSegment::Float { bytes, little }),
             _ => Err(unsupported()),
         };
     }
@@ -6207,6 +6227,12 @@ fn render_bit_array(parts: &[(String, BitSegment)]) -> String {
                 });
             }
             // A 32-bit float that does not fit is an error on Erlang.
+            BitSegment::Float { bytes: 2, little } => {
+                let order = if *little { "le" } else { "be" };
+                out.push_str(&format!(
+                    "{{ let __h = crate::gleam_inspect::f16_bits(({value}) as f64).unwrap_or_else(|| panic!(\"the float does not fit a 16 bit segment\")); __bits.extend_from_slice(&__h.to_{order}_bytes()); }} "
+                ));
+            }
             BitSegment::Float { bytes, little } => {
                 let (ty, order) = (if *bytes == 4 { "f32" } else { "f64" }, if *little { "le" } else { "be" });
                 out.push_str(&format!(
