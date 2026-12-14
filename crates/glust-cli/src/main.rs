@@ -13,6 +13,7 @@ use tracing::info;
 #[derive(Parser)]
 #[command(name = "glust")]
 #[command(about = "Gleam transpiler to native targets")]
+#[command(version = env!("GLUST_VERSION"))]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -170,7 +171,12 @@ fn build_package(root: &Path, mode: Mode) -> Result<()> {
 
     // One Rust module per Gleam module, plus a `lib.rs` declaring them all.
     // Stdlib modules are copied in as hand-written Rust implementations.
-    let mut lib = String::new();
+    // `crate::GLUST_VERSION` says which Glust made the program, so a port
+    // can report it (Nabokov's `version` does).
+    let mut lib = format!(
+        "/// The Glust that generated this crate.\npub const GLUST_VERSION: &str = {:?};\n",
+        env!("GLUST_VERSION")
+    );
     let config = merged_config(&root, &packages)?;
     // `[ffi.mappings.<ext>] module = "ports_x"` routes wrappers that call
     // `ext::*` to the local port module instead (`crate::ports_x::*`).

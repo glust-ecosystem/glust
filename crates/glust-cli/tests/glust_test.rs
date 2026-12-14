@@ -700,3 +700,27 @@ fn a_debug_build_says_it_only_checks() {
     assert!(log.contains("no binary was built"), "{log}");
     assert!(!log.contains("cargo debug"), "{log}");
 }
+
+/// `glust --version` says which Glust this is, and every generated crate
+/// carries the same text as `crate::GLUST_VERSION`, so a program can report
+/// the Glust that built it (Nabokov's `version` command does).
+#[test]
+fn the_version_is_printed_and_written_into_the_generated_crate() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glust")).arg("--version").output().expect("run glust");
+    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(output.status.success(), "{printed}");
+    let version = printed.strip_prefix("glust ").expect("starts with glust");
+    assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}");
+
+    let work = copy_fixture("testing");
+    let project = work.path().join("testing");
+    let output = Command::new(env!("CARGO_BIN_EXE_glust"))
+        .args(["build", "--path"])
+        .arg(&project)
+        .env("GLUST_BUILD_DIR", work.path().join("build"))
+        .output()
+        .expect("run glust");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lib = std::fs::read_to_string(work.path().join("build/src/lib.rs")).unwrap();
+    assert!(lib.contains(&format!("pub const GLUST_VERSION: &str = {version:?};")), "{lib}");
+}
